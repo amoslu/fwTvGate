@@ -89,7 +89,7 @@ def _validate_channel_entry(item: Any) -> dict[str, Any] | None:
         "name": name,
         "streams": streams,
         "languages": languages,
-        "is_geo_blocked": item.get("is_geo_blocked") is True,
+        "is_geo_blocked": item.get("isGeoBlocked", item.get("is_geo_blocked", False)) is True,
     }
 
 

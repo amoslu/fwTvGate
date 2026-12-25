@@ -56,7 +56,7 @@ def test_validate_entries_normalizes_and_filters_fields():
             "name": "  CCTV-1  ",
             "sources": {"streams": [" http://a ", "  ", 123, "http://b", "http://a", None]},
             "languages": [" zho ", 5, None, "eng"],
-            "is_geo_blocked": True,
+            "isGeoBlocked": True,
             "extra": "ignored",
         },
         {
@@ -64,14 +64,26 @@ def test_validate_entries_normalizes_and_filters_fields():
             "name": "N2",
             "sources": {"streams": ["http://c"]},
             "languages": "zho",
-            "is_geo_blocked": 1,
+            "isGeoBlocked": 1,
         },
         {
             "nanoid": "n3",
             "name": "N3",
             "sources": {"streams": ["http://d"]},
             "languages": None,
-            "is_geo_blocked": "true",
+            "isGeoBlocked": "true",
+        },
+        {
+            "nanoid": "n4",
+            "name": "N4",
+            "sources": {"streams": ["http://e"]},
+            "isGeoBlocked": False,
+        },
+        {
+            "nanoid": "n5",
+            "name": "N5",
+            "sources": {"streams": ["http://f"]},
+            "is_geo_blocked": True,
         },
     ]
 
@@ -99,6 +111,20 @@ def test_validate_entries_normalizes_and_filters_fields():
             "streams": ["http://d"],
             "languages": [],
             "is_geo_blocked": False,
+        },
+        {
+            "nanoid": "n4",
+            "name": "N4",
+            "streams": ["http://e"],
+            "languages": [],
+            "is_geo_blocked": False,
+        },
+        {
+            "nanoid": "n5",
+            "name": "N5",
+            "streams": ["http://f"],
+            "languages": [],
+            "is_geo_blocked": True,
         },
     ]
 
@@ -240,7 +266,7 @@ def test_apply_inserts_channels_dedupes_urls_and_links(conn):
                 "name": "Alpha",
                 "sources": {"streams": ["http://shared", "http://a"]},
                 "languages": ["zho"],
-                "is_geo_blocked": True,
+                "isGeoBlocked": True,
             },
             {
                 "nanoid": "b",
@@ -333,7 +359,7 @@ def test_apply_updates_existing_preserves_manual_and_disabled(conn):
                 "name": "Alpha New",
                 "sources": {"streams": ["http://keep", "http://fresh"]},
                 "languages": ["zho", "yue"],
-                "is_geo_blocked": True,
+                "isGeoBlocked": True,
             }
         ]
     )
