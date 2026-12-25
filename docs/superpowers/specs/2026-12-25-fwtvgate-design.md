@@ -125,7 +125,7 @@ fwTvGate/
 
 - `countries(code PK, name_en, name_zh, channel_count, enabled, last_fetched_at, fetch_status)`
 - `channels(id PK, nanoid, country, name_en, name_zh, name_zh_manual, translation_source, languages JSON, is_geo_blocked, disabled, first_seen_at, last_seen_at, removed_at)`
-  - `name_zh` 为最终展示名（优先级：人工译文 > 词典 > LLM > 英文原名）；`name_zh_manual` 非空时覆盖自动译文。
+  - `name_zh` 为最终展示名，优先级：**频道级人工译文 `name_zh_manual` > 全局人工译文（`translations.source=manual`） > 词典 > LLM 缓存 > 英文原名**。全局人工译文按规范化英文名 `name_key` 匹配。
   - `removed_at` 非空表示上游已不再包含该频道（软删除，不参与生成）。
 - `streams(id PK, channel_id FK, url, url_hash UNIQUE, disabled, status, consecutive_failures, ever_ok, last_checked_at, last_ok_at, latency_ms, last_error)`
   - `status`：`unknown` / `ok` / `failed`。
@@ -137,7 +137,7 @@ fwTvGate/
 
 ### 7.4 刷新流水线
 
-同一时间只允许一个刷新任务运行（进程内锁）；页面手动触发时若正在运行返回 409。
+同一时间只允许一个刷新任务运行（进程内锁）。`POST /api/refresh` 手动触发时若正在运行返回 409；由配置保存（地区、设置）触发的刷新不返回 409，而是置一个“待刷新”标记：当前轮结束后自动再跑一轮，运行期间多次保存合并为一次。
 
 1. **拉取元数据**：`tv/countries_metadata.json`、`tv/languages_metadata.json`。失败则本轮中止，已有数据不动。
 2. **拉取已启用国家**：逐个请求 `tv/countries/{cc}.json`（小写码）。获取方式：`raw.githubusercontent.com` 为主，失败重试 2 次（指数退避）后改用备用路径（GitHub API contents 或 jsDelivr 镜像，地址集中配置）。单国失败只影响该国：记录错误，保留该国旧数据，其他国继续。
@@ -154,11 +154,15 @@ fwTvGate/
 
 ### 7.5 翻译
 
-- 优先级：`translations.source=manual` > 人工改过的频道译文 > 词典 > LLM 缓存 > 英文原名。
+- 优先级：频道级人工译文 `name_zh_manual` > 全局人工译文（`translations.source=manual`） > 词典 > LLM 缓存 > 英文原名。
+- 人工编辑有两种范围（页面上的“应用到同名频道”勾选框，默认不勾）：
+  - 只改当前频道：写 `channels.name_zh_manual`，只影响这一个频道。
+  - 应用到同名频道：写 `translations(name_key, source=manual)`，所有规范化英文名相同的频道生效；同时清空被编辑频道的 `name_zh_manual`，让它跟随全局译文。
+  - 清空译文即恢复自动翻译（删除对应的 manual 记录/字段）。
 - 查 `translations` 表：命中直接用，不再调 LLM。
 - 词典：内置 `channel_dict.json`（英文名或规范化英文名 → 中文名），覆盖常见台名（CCTV 各套、卫视、BBC、CNN 等）。词典补充词条进 `translations`（source=`dict`）。
 - LLM 兜底（仅当三个 LLM 环境变量齐全）：把未命中的名字按批（默认每批 50 个，可常数）发给 OpenAI 兼容接口，要求返回 JSON 对象 `{英文名: 中文名}`；解析失败或数量对不上则该批保留英文名并记录错误，不阻塞后续步骤。成功结果写入 `translations`（source=`llm`），之后所有频道共享。
-- 译文只处理“译名”，不改变英文原名；页面可人工编辑，保存后写 `translations`（source=`manual`）并更新该频道 `name_zh_manual`。
+- 译文只处理“译名”，不改变英文原名。
 - 翻译失败不影响刷新：保留英文名；下一轮只对仍缺译文的正常重试（对 LLM 失败名字加有限重试次数，如每次刷新最多试 2 次，避免每轮重复烧钱；可在 `translations` 里记录失败次数与最近尝试时间）。
 
 ### 7.6 探测
@@ -201,11 +205,11 @@ fwTvGate/
 - 主要 API（JSON）：
   - `POST /api/auth/login`、`POST /api/auth/logout`
   - `GET /api/countries`、`PUT /api/countries`（启用列表；保存后入队刷新）
-  - `GET /api/channels?country=&status=&q=`、`PATCH /api/channels/{id}`（`name_zh_manual`、`disabled`）
+  - `GET /api/channels?country=&status=&q=`、`PATCH /api/channels/{id}`（`name_zh` + `apply_to_same_name` 布尔、`disabled`；`name_zh` 为空表示清除人工译文）
   - `PATCH /api/streams/{id}`（`disabled`）、`POST /api/streams/{id}/probe`
   - `POST /api/refresh`、`GET /api/status`、`GET /api/runs?limit=`
   - `GET /api/settings`、`PUT /api/settings`
-- 配置变更（国家、设置）保存后触发刷新；频道/流禁用、译文修改立即重新生成播放列表（不需要重新拉取）。
+- 配置变更（国家、设置）保存接口总是成功返回；随后触发刷新：没有任务在跑就立即启动，有任务在跑就置待刷新标记，当前轮结束后自动补跑一轮（见 7.4）。频道/流禁用、译文修改立即重新生成播放列表（不需要重新拉取）。
 
 ### 7.9 调度
 
