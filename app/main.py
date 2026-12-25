@@ -15,6 +15,8 @@ from app import db
 from app.api import auth as auth_api
 from app.api import channels as channels_api
 from app.api import countries as countries_api
+from app.api import playlist as playlist_api
+from app.api import streams as streams_api
 from app.config import Config, load_or_create_secret
 from app.fetcher import Fetcher
 from app.pipeline import RefreshManager, has_successful_run, run_refresh_pipeline
@@ -128,6 +130,8 @@ def create_app(
     app.include_router(auth_api.router)
     app.include_router(countries_api.router)
     app.include_router(channels_api.router)
+    app.include_router(streams_api.router)
+    app.include_router(playlist_api.router)
 
     # Static admin web must stay last so it never shadows API routes.
     web_dir = (
