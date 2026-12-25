@@ -4,8 +4,21 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+import httpx
+
+from app import db
+from app.country_names import load_country_names_zh
+from app.fetcher import FetchError, Fetcher
+from app.playlist import regenerate_playlist
+from app.prober import probe_and_record, select_stream_ids_for_probe
+from app.settings import get_settings
+from app.timeutil import now_iso
+from app.translator import LlmClient, refresh_channel_names, translate_missing
 
 _COUNTRY_CODE_RE = re.compile(r"[A-Za-z]{2}")
 
@@ -219,3 +232,159 @@ def apply_country_channels(
         removed=removed,
         skipped=skipped,
     )
+
+
+async def run_refresh_pipeline(
+    *,
+    db_path: Path,
+    data_dir: Path,
+    fetcher: Fetcher,
+    llm: LlmClient | None,
+    probe_client: httpx.AsyncClient,
+    trigger: str,
+    now: Callable[[], str] = now_iso,
+) -> dict[str, Any]:
+    run_id: int | None = None
+    status = "failed"
+    errors: list[str] = []
+    countries_fetched = 0
+    countries_failed: list[str] = []
+    ingest = {"added": 0, "updated": 0, "removed": 0, "skipped": 0}
+    translation = {"missing": 0, "translated": 0, "failed": 0, "skipped": 0}
+    probe = {"checked": 0, "ok": 0, "failed": 0}
+    playlist_bytes = 0
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = db.connect(db_path)
+        now_str = now()
+        cur = conn.execute(
+            "INSERT INTO refresh_runs(trigger, started_at, status) VALUES (?, ?, 'running')",
+            (trigger, now_str),
+        )
+        run_id = int(cur.lastrowid)
+        conn.commit()
+        settings = get_settings(conn)
+
+        countries_meta = validate_countries_metadata(await fetcher.fetch_countries_metadata())
+        languages_meta = await fetcher.fetch_languages_metadata()
+        if not isinstance(languages_meta, dict):
+            raise InvalidPayloadError("languages metadata must be an object")
+
+        zh_names = load_country_names_zh()
+        existing_zh = {
+            row["code"]: row["name_zh"]
+            for row in conn.execute("SELECT code, name_zh FROM countries").fetchall()
+        }
+        for raw_code, meta in countries_meta.items():
+            code = raw_code.lower()
+            name_en = meta["country"]
+            name_zh = zh_names.get(code) or (existing_zh.get(code) or "").strip() or name_en
+            upsert_country(
+                conn,
+                code=code,
+                name_en=name_en,
+                name_zh=name_zh,
+                channel_count=meta["channelCount"],
+            )
+
+        enabled_codes = [
+            row["code"]
+            for row in conn.execute("SELECT code FROM countries WHERE enabled = 1 ORDER BY code ASC")
+        ]
+        for code in enabled_codes:
+            try:
+                payload = await fetcher.fetch_country(code)
+                entries, skipped = validate_channel_entries(payload)
+            except (FetchError, InvalidPayloadError) as exc:
+                errors.append(f"country {code}: {type(exc).__name__}: {exc}")
+                countries_failed.append(code)
+                conn.execute(
+                    "UPDATE countries SET fetch_status = 'error', last_fetched_at = ? WHERE code = ?",
+                    (now_str, code),
+                )
+                conn.commit()
+                continue
+            result = apply_country_channels(conn, code, entries, skipped=skipped, now=now_str)
+            countries_fetched += 1
+            ingest["added"] += result.added
+            ingest["updated"] += result.updated
+            ingest["removed"] += result.removed
+            ingest["skipped"] += result.skipped
+
+        pending_names = [
+            row["name_en"]
+            for row in conn.execute(
+                "SELECT DISTINCT ch.name_en FROM channels ch "
+                "JOIN countries co ON co.code = ch.country "
+                "WHERE ch.removed_at IS NULL AND co.enabled = 1 AND ch.translation_source = 'none'"
+            )
+        ]
+        translated = await translate_missing(conn, pending_names, llm)
+        for key in translation:
+            translation[key] = int(translated.get(key, 0))
+        refresh_channel_names(conn)
+
+        stream_ids = select_stream_ids_for_probe(
+            conn, ttl_hours=settings.probe_ttl_hours, now=now_str
+        )
+        probed = await probe_and_record(
+            conn,
+            stream_ids,
+            probe_client,
+            timeout=settings.probe_timeout_seconds,
+            user_agent=settings.user_agent,
+            concurrency=settings.probe_concurrency,
+            threshold=settings.failure_threshold,
+        )
+        for key in probe:
+            probe[key] = int(probed.get(key, 0))
+
+        content = regenerate_playlist(conn, settings, data_dir)
+        playlist_bytes = len(content.encode("utf-8"))
+        status = "partial" if countries_failed else "success"
+    except Exception as exc:
+        status = "failed"
+        errors.append(f"{type(exc).__name__}: {exc}")
+        if conn is not None:
+            conn.rollback()
+    finally:
+        summary = {
+            "run_id": run_id if run_id is not None else 0,
+            "status": status,
+            "trigger": trigger,
+            "countries_fetched": countries_fetched,
+            "countries_failed": countries_failed,
+            "ingest": ingest,
+            "translation": translation,
+            "probe": probe,
+            "playlist_bytes": playlist_bytes,
+            "errors": errors,
+        }
+        if conn is not None:
+            try:
+                if run_id is not None:
+                    conn.execute(
+                        "UPDATE refresh_runs SET finished_at = ?, status = ?, summary = ?, error = ? "
+                        "WHERE id = ?",
+                        (
+                            now(),
+                            status,
+                            json.dumps(summary, ensure_ascii=False),
+                            "; ".join(errors) or None,
+                            run_id,
+                        ),
+                    )
+                    conn.commit()
+            except Exception:
+                pass
+            finally:
+                conn.close()
+    return summary
+
+
+def has_successful_run(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM refresh_runs WHERE status IN ('success', 'partial') LIMIT 1"
+    ).fetchone()
+    return row is not None
