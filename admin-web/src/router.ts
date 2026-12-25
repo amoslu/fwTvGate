@@ -1,4 +1,3 @@
-import { defineComponent, h } from "vue";
 import {
   createRouter,
   createWebHashHistory,
@@ -8,21 +7,16 @@ import {
 import ChannelsView from "./views/ChannelsView.vue";
 import CountriesView from "./views/CountriesView.vue";
 import LoginView from "./views/LoginView.vue";
-
-function placeholder(label: string) {
-  return defineComponent({
-    name: "PlaceholderView",
-    render: () => h("p", { class: "placeholder" }, `${label}（待实现）`),
-  });
-}
+import SettingsView from "./views/SettingsView.vue";
+import StatusView from "./views/StatusView.vue";
 
 const routes: RouteRecordRaw[] = [
   { path: "/", redirect: "/countries" },
   { path: "/login", name: "login", component: LoginView },
   { path: "/countries", name: "countries", component: CountriesView },
   { path: "/channels", name: "channels", component: ChannelsView },
-  { path: "/status", name: "status", component: placeholder("状态页") },
-  { path: "/settings", name: "settings", component: placeholder("设置页") },
+  { path: "/status", name: "status", component: StatusView },
+  { path: "/settings", name: "settings", component: SettingsView },
 ];
 
 export const router = createRouter({
