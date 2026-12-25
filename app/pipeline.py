@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from app.timeutil import now_iso
 from app.translator import LlmClient, refresh_channel_names, translate_missing
 
 _COUNTRY_CODE_RE = re.compile(r"[A-Za-z]{2}")
+logger = logging.getLogger(__name__)
 
 
 class InvalidPayloadError(Exception):
@@ -388,3 +391,65 @@ def has_successful_run(conn: sqlite3.Connection) -> bool:
         "SELECT 1 FROM refresh_runs WHERE status IN ('success', 'partial') LIMIT 1"
     ).fetchone()
     return row is not None
+
+
+class RefreshManager:
+    """Single-flight refresh runner: one run at a time, queued requests coalesce."""
+
+    def __init__(self, run_fn: Callable[[str], Awaitable[dict[str, Any]]]) -> None:
+        self._run_fn = run_fn
+        self._task: asyncio.Task[None] | None = None
+        self._pending = False
+        self._current_trigger: str | None = None
+        self._current_started_at: str | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    @property
+    def pending(self) -> bool:
+        return self._pending
+
+    @property
+    def current_trigger(self) -> str | None:
+        return self._current_trigger
+
+    @property
+    def current_started_at(self) -> str | None:
+        return self._current_started_at
+
+    def request(self, trigger: str) -> str:
+        if self.running:
+            self._pending = True
+            return "queued"
+        self._pending = False
+        self._current_trigger = trigger
+        self._current_started_at = now_iso()
+        self._task = asyncio.create_task(self._drain(trigger))
+        return "started"
+
+    async def _drain(self, trigger: str) -> None:
+        while True:
+            async with self._lock:
+                try:
+                    await self._run_fn(trigger)
+                except Exception:
+                    logger.exception("refresh run failed (trigger=%s)", trigger)
+                finally:
+                    self._current_trigger = None
+                    self._current_started_at = None
+                    # Consume the queued flag only after the run: a request may arrive
+                    # before the background task starts or while run_fn is executing.
+                    queued = self._pending
+                    self._pending = False
+            if not queued:
+                return
+            trigger = "queued"
+            self._current_trigger = trigger
+            self._current_started_at = now_iso()
+
+    async def wait_idle(self) -> None:
+        while self._task is not None and not self._task.done():
+            await self._task
