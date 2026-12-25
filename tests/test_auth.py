@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -178,6 +179,42 @@ def test_get_conn_dependency_opens_and_closes_connection(tmp_path):
     assert len(captured) == 1
     with pytest.raises(sqlite3.ProgrammingError):
         captured[0].execute("SELECT 1")
+
+
+async def test_get_conn_works_in_async_routes_and_concurrent_requests(tmp_path):
+    app = create_app(_config(tmp_path), start_scheduler=False)
+
+    @app.get("/api/db-async")
+    async def _db_async(conn=Depends(get_conn)):
+        return {"countries": conn.execute("SELECT COUNT(*) FROM countries").fetchone()[0]}
+
+    @app.get("/api/db-sync")
+    def _db_sync(conn=Depends(get_conn)):
+        return {"countries": conn.execute("SELECT COUNT(*) FROM countries").fetchone()[0]}
+
+    # Keep test routes ahead of the catch-all static mount.
+    app.router.routes.insert(0, app.router.routes.pop())
+    app.router.routes.insert(0, app.router.routes.pop())
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            # An async endpoint runs on the event loop, not on the thread that
+            # opened the dependency's sqlite3 connection.
+            resp = await client.get("/api/db-async")
+            assert resp.status_code == 200
+            assert resp.json() == {"countries": 3}
+
+            async def call(path: str):
+                r = await client.get(path)
+                return r.status_code, r.json()
+
+            paths = ["/api/db-async", "/api/db-sync"] * 6
+            results = await asyncio.gather(*(call(path) for path in paths))
+
+    assert results == [(200, {"countries": 3})] * len(paths)
 
 
 def test_llm_enabled_creates_client_and_closes_it(tmp_path):

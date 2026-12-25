@@ -10,7 +10,9 @@ from app.auth import SESSION_COOKIE_NAME, verify_session_token
 
 
 def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
-    conn = db.connect(request.app.state.db_path)
+    # FastAPI may run the dependency and the endpoint on different threads;
+    # each connection is still used sequentially within one request.
+    conn = db.connect(request.app.state.db_path, check_same_thread=False)
     try:
         yield conn
     finally:

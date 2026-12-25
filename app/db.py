@@ -47,8 +47,10 @@ CREATE INDEX IF NOT EXISTS idx_channel_streams_stream ON channel_streams(stream_
 DEFAULT_COUNTRIES = ("cn", "hk", "tw")
 
 
-def connect(db_path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=10)
+def connect(db_path: str | Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        str(db_path), timeout=10, check_same_thread=check_same_thread
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
