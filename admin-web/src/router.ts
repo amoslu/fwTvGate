@@ -5,6 +5,8 @@ import {
   type RouteRecordRaw,
 } from "vue-router";
 
+import ChannelsView from "./views/ChannelsView.vue";
+import CountriesView from "./views/CountriesView.vue";
 import LoginView from "./views/LoginView.vue";
 
 function placeholder(label: string) {
@@ -17,8 +19,8 @@ function placeholder(label: string) {
 const routes: RouteRecordRaw[] = [
   { path: "/", redirect: "/countries" },
   { path: "/login", name: "login", component: LoginView },
-  { path: "/countries", name: "countries", component: placeholder("地区页") },
-  { path: "/channels", name: "channels", component: placeholder("频道页") },
+  { path: "/countries", name: "countries", component: CountriesView },
+  { path: "/channels", name: "channels", component: ChannelsView },
   { path: "/status", name: "status", component: placeholder("状态页") },
   { path: "/settings", name: "settings", component: placeholder("设置页") },
 ];
