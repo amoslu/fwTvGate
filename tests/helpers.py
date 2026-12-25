@@ -1,6 +1,55 @@
 import hashlib
 import json
-from app import db
+from contextlib import contextmanager
+
+from fastapi.testclient import TestClient
+
+from app.config import Config
+from app.main import create_app
+
+
+class RecordingManager:
+    def __init__(self):
+        self.requests = []
+        self.running = False
+        self.pending = False
+        self.current_trigger = None
+        self.current_started_at = None
+
+    def request(self, trigger):
+        self.requests.append(trigger)
+        return "started"
+
+    async def wait_idle(self):
+        pass
+
+
+def login(client, password="pw"):
+    response = client.post("/api/auth/login", json={"password": password})
+    assert response.status_code == 200, response.text
+    return response
+
+
+@contextmanager
+def make_client(tmp_path, *, manager=None, fetch_transport=None, probe_transport=None,
+                llm_transport=None):
+    config = Config(
+        admin_password="pw",
+        data_dir=tmp_path,
+        secret="test-secret",
+        web_dir=tmp_path / "no-web",
+    )
+    active_manager = manager if manager is not None else RecordingManager()
+    app = create_app(
+        config,
+        fetch_transport=fetch_transport,
+        probe_transport=probe_transport,
+        llm_transport=llm_transport,
+        start_scheduler=False,
+        manager=active_manager,
+    )
+    with TestClient(app) as client:
+        yield client, active_manager
 
 
 def insert_country(conn, code, *, name_en="", name_zh="", enabled=1):
