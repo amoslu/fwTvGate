@@ -33,7 +33,10 @@ def _coerce(key: str, value: Any) -> Any:
     if key in _FLOAT_FIELDS:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{key} must be a number")
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{key} must be > 0") from exc
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{key} must be > 0")
         return value

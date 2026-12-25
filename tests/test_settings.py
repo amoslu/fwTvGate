@@ -24,3 +24,16 @@ def test_invalid_updates_rejected_atomically(conn):
 def test_float_coercion(conn):
     put_settings(conn, {"refresh_interval_hours": 2})
     assert get_settings(conn).refresh_interval_hours == 2.0
+
+def test_float_overflow_rejected_on_write(conn):
+    with pytest.raises(ValueError):
+        put_settings(conn, {"refresh_interval_hours": 10**400})
+    assert get_settings(conn) == Settings()
+
+def test_stored_float_overflow_falls_back_to_default(conn):
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES ('refresh_interval_hours', ?)",
+        (str(10**400),),
+    )
+    conn.commit()
+    assert get_settings(conn) == Settings()

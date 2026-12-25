@@ -390,6 +390,78 @@ async def test_llm_failure_does_not_block_refresh(tmp_path):
     assert "Zeta TV" in playlist and zeta_stream in playlist
 
 
+async def test_malformed_stream_url_does_not_abort_refresh(tmp_path):
+    bad_stream = "http://[bad-ipv6]/x"
+    good_stream = "http://streams.test/good.m3u8"
+    h = PipelineHarness(
+        tmp_path,
+        countries_payload={
+            "cn": [
+                channel("good", "Good TV", good_stream),
+                channel("bad", "Bad TV", bad_stream),
+            ]
+        },
+        metadata={"CN": {"country": "China", "channelCount": 2}},
+        streams={good_stream: "#EXTM3U\n"},
+    )
+
+    summary = await h.run()
+
+    assert summary["status"] == "success"
+    assert summary["errors"] == []
+    assert summary["playlist_bytes"] > 0
+    assert summary["probe"] == {"checked": 2, "ok": 1, "failed": 1}
+
+    good_row = h.query_one(
+        "SELECT status, ever_ok, consecutive_failures, last_error FROM streams WHERE url = ?",
+        (good_stream,),
+    )
+    assert tuple(good_row) == ("ok", 1, 0, None)
+
+    bad_row = h.query_one(
+        "SELECT status, consecutive_failures, last_error, last_checked_at, latency_ms "
+        "FROM streams WHERE url = ?",
+        (bad_stream,),
+    )
+    assert bad_row["status"] == "unknown"
+    assert bad_row["consecutive_failures"] == 1
+    assert bad_row["last_error"] == "invalid url"
+    assert bad_row["last_checked_at"] is not None
+    assert bad_row["latency_ms"] is None
+
+    playlist = h.playlist_path().read_text(encoding="utf-8")
+    assert "Good TV" in playlist and good_stream in playlist
+    assert bad_stream not in playlist
+
+
+async def test_llm_malformed_base_url_does_not_block_refresh(tmp_path):
+    llm = LlmClient(
+        "http://[bad-ipv6]",
+        "key",
+        "model-x",
+        make_client(lambda request: httpx.Response(200)),
+    )
+    zeta_stream = "http://streams.test/zeta.m3u8"
+    h = PipelineHarness(
+        tmp_path,
+        countries_payload={"cn": [channel("zeta", "Zeta TV", zeta_stream)]},
+        metadata={"CN": {"country": "China", "channelCount": 1}},
+        streams={zeta_stream: "#EXTM3U\n"},
+    )
+
+    summary = await h.run(llm=llm)
+
+    assert summary["status"] == "success"
+    assert summary["translation"] == {"missing": 1, "translated": 0, "failed": 1, "skipped": 0}
+    assert summary["errors"] == []
+    channel_row = h.query_one(
+        "SELECT name_zh, translation_source FROM channels WHERE nanoid = 'zeta'"
+    )
+    assert tuple(channel_row) == ("Zeta TV", "none")
+    playlist = h.playlist_path().read_text(encoding="utf-8")
+    assert "Zeta TV" in playlist and zeta_stream in playlist
+
+
 async def test_probe_ttl_skips_fresh_streams_on_second_run(tmp_path):
     h = PipelineHarness(tmp_path)
     first = await h.run()

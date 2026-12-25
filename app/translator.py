@@ -185,7 +185,7 @@ class LlmClient:
             response = await self.client.post(
                 url, headers=headers, json=body, timeout=self.timeout
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise LLMError(f"LLM 请求失败: {exc}") from exc
         if not response.is_success:
             raise LLMError(f"LLM 返回 HTTP {response.status_code}")

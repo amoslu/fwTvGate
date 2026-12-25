@@ -55,6 +55,8 @@ async def probe_url(
         return ProbeResult(False, None, "timeout", now_iso())
     except httpx.HTTPError:
         return ProbeResult(False, None, "network error", now_iso())
+    except httpx.InvalidURL:
+        return ProbeResult(False, None, "invalid url", now_iso())
 
     if "#extm3u" not in body.lower():
         return ProbeResult(False, None, "not m3u8", now_iso())

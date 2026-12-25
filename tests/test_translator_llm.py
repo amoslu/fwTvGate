@@ -243,6 +243,22 @@ async def test_network_error_raises_llm_error():
         await make_llm(handler).translate_batch(["A"])
 
 
+async def test_malformed_base_url_raises_llm_error_and_records_failure(conn):
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+    _open_clients.append(client)
+    llm = LlmClient("http://[bad-ipv6]", "key", "model-x", client)
+
+    with pytest.raises(LLMError):
+        await llm.translate_batch(["A"])
+
+    out = await translate_missing(conn, ["A"], llm)
+    assert out == {"missing": 1, "translated": 0, "failed": 1, "skipped": 0}
+    row = conn.execute(
+        "SELECT name_zh, fail_count FROM translations WHERE name_key='a'"
+    ).fetchone()
+    assert row["name_zh"] is None and row["fail_count"] == 1
+
+
 @pytest.mark.parametrize(
     "payload",
     [

@@ -25,6 +25,11 @@ _CHANNEL_COLUMNS = (
     "id, nanoid, country, name_en, name_zh, name_zh_manual, translation_source, "
     "languages, is_geo_blocked, disabled"
 )
+_STREAM_COLUMNS = (
+    "s.id, s.url, s.disabled, s.status, s.consecutive_failures, s.ever_ok, "
+    "s.last_checked_at, s.last_ok_at, s.latency_ms, s.last_error"
+)
+_STREAM_CHUNK_SIZE = 500
 
 
 class ChannelPatch(BaseModel):
@@ -33,39 +38,58 @@ class ChannelPatch(BaseModel):
     disabled: bool | None = None
 
 
-def _streams_for_channel(conn: sqlite3.Connection, channel_id: int) -> list[dict]:
+def _stream_payload(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "url": row["url"],
+        "disabled": bool(row["disabled"]),
+        "status": row["status"],
+        "consecutive_failures": row["consecutive_failures"],
+        "ever_ok": bool(row["ever_ok"]),
+        "last_checked_at": row["last_checked_at"],
+        "last_ok_at": row["last_ok_at"],
+        "latency_ms": row["latency_ms"],
+        "last_error": row["last_error"],
+    }
+
+
+def _streams_for_channel(conn: sqlite3.Connection, channel_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT s.id, s.url, s.disabled, s.status, s.consecutive_failures, s.ever_ok, "
-        "s.last_checked_at, s.last_ok_at, s.latency_ms, s.last_error "
+        f"SELECT {_STREAM_COLUMNS} "
         "FROM channel_streams cs JOIN streams s ON s.id = cs.stream_id "
         "WHERE cs.channel_id = ? ORDER BY s.id ASC",
         (channel_id,),
     ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "url": row["url"],
-            "disabled": bool(row["disabled"]),
-            "status": row["status"],
-            "consecutive_failures": row["consecutive_failures"],
-            "ever_ok": bool(row["ever_ok"]),
-            "last_checked_at": row["last_checked_at"],
-            "last_ok_at": row["last_ok_at"],
-            "latency_ms": row["latency_ms"],
-            "last_error": row["last_error"],
-        }
-        for row in rows
-    ]
+    return [_stream_payload(row) for row in rows]
 
 
-def _channel_payload_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+def _streams_for_channels(
+    conn: sqlite3.Connection, channel_ids: list[int]
+) -> dict[int, list[dict[str, Any]]]:
+    grouped: dict[int, list[dict[str, Any]]] = {channel_id: [] for channel_id in channel_ids}
+    for start in range(0, len(channel_ids), _STREAM_CHUNK_SIZE):
+        chunk = channel_ids[start : start + _STREAM_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT cs.channel_id, {_STREAM_COLUMNS} "
+            "FROM channel_streams cs JOIN streams s ON s.id = cs.stream_id "
+            f"WHERE cs.channel_id IN ({placeholders}) ORDER BY s.id ASC",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            grouped[row["channel_id"]].append(_stream_payload(row))
+    return grouped
+
+
+def _channel_payload_from_row(
+    row: sqlite3.Row, streams: list[dict[str, Any]]
+) -> dict[str, Any]:
     try:
         languages = json.loads(row["languages"])
     except (TypeError, ValueError):
         languages = []
     if not isinstance(languages, list):
         languages = []
-    streams = _streams_for_channel(conn, row["id"])
     disabled = bool(row["disabled"])
     return {
         "id": row["id"],
@@ -90,7 +114,8 @@ def _channel_payload(conn: sqlite3.Connection, channel_id: int) -> dict[str, Any
     ).fetchone()
     if row is None:
         return None
-    return _channel_payload_from_row(conn, row)
+    streams = _streams_for_channel(conn, channel_id)
+    return _channel_payload_from_row(row, streams)
 
 
 @router.get("")
@@ -116,13 +141,19 @@ async def list_channels(
     rows = conn.execute(sql, params).fetchall()
 
     needle = q.lower() if q else None
+    if needle is not None:
+        rows = [
+            row
+            for row in rows
+            if any(
+                needle in (name or "").lower()
+                for name in (row["name_en"], row["name_zh"], row["name_zh_manual"])
+            )
+        ]
+    streams_by_channel = _streams_for_channels(conn, [row["id"] for row in rows])
     result: list[dict[str, Any]] = []
     for row in rows:
-        if needle is not None:
-            names = (row["name_en"], row["name_zh"], row["name_zh_manual"])
-            if not any(needle in (name or "").lower() for name in names):
-                continue
-        payload = _channel_payload_from_row(conn, row)
+        payload = _channel_payload_from_row(row, streams_by_channel[row["id"]])
         if status is not None and payload["status"] != status:
             continue
         result.append(payload)

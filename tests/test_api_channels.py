@@ -224,6 +224,47 @@ def test_list_filters_and_shape(tmp_path):
         assert client.get("/api/channels", params={"status": "bogus"}).status_code == 400
 
 
+def test_list_returns_each_channels_streams_including_empty(tmp_path):
+    with make_client(tmp_path) as (client, _manager):
+        login(client)
+        conn = db.connect(tmp_path / "fwtvgate.db")
+        try:
+            insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+            ch_a = insert_channel(conn, nanoid="a", country="cn", name_en="A TV")
+            ch_b = insert_channel(conn, nanoid="b", country="cn", name_en="B TV")
+            ch_empty = insert_channel(conn, nanoid="e", country="cn", name_en="Empty TV")
+            s_shared = insert_stream(
+                conn, "http://s/shared.m3u8", channel_id=ch_a, status="ok", ever_ok=1
+            )
+            s_a = insert_stream(conn, "http://s/a-only.m3u8", channel_id=ch_a)
+            s_b = insert_stream(
+                conn, "http://s/b-only.m3u8", channel_id=ch_b, status="failed"
+            )
+            conn.execute(
+                "INSERT INTO channel_streams(channel_id, stream_id) VALUES (?, ?)",
+                (ch_b, s_shared),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        resp = client.get("/api/channels")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert [c["id"] for c in data] == [ch_a, ch_b, ch_empty]
+        by_id = {c["id"]: c for c in data}
+        assert [s["id"] for s in by_id[ch_a]["streams"]] == [s_shared, s_a]
+        assert [s["id"] for s in by_id[ch_b]["streams"]] == [s_shared, s_b]
+        assert by_id[ch_b]["status"] == "ok"
+        assert by_id[ch_empty]["streams"] == []
+        assert by_id[ch_empty]["status"] == "unknown"
+
+        # q 过滤后仍返回完整 streams
+        filtered = client.get("/api/channels", params={"q": "b tv"}).json()
+        assert [c["id"] for c in filtered] == [ch_b]
+        assert [s["id"] for s in filtered[0]["streams"]] == [s_shared, s_b]
+
+
 def test_patch_single_channel_translation_regenerates_playlist(tmp_path):
     with make_client(tmp_path) as (client, manager):
         login(client)

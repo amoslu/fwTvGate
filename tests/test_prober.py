@@ -96,6 +96,16 @@ async def test_probe_url_network_error_and_timeout_during_body():
     assert r2.ok is False and r2.error == "timeout" and r2.latency_ms is None
 
 
+async def test_probe_url_malformed_url_is_normal_failure():
+    def handler(req):
+        raise AssertionError("malformed URL should not reach transport")
+
+    client = make_client(handler)
+    r = await probe_url("http://[bad-ipv6]/x", client, timeout=1, user_agent="ua")
+    assert r.ok is False and r.error == "invalid url" and r.latency_ms is None
+    assert r.checked_at.endswith("+00:00")
+
+
 async def test_probe_url_caps_body_read_at_max_bytes():
     # 只读前 4096 字节即断开；首块合法即成功，后续大块不应被读完
     large = _ChunkStream([b"#EXTM3U\n"] + [b"x" * 1023] * 20)
