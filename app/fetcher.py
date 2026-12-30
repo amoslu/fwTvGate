@@ -41,6 +41,23 @@ class Fetcher:
                     await asyncio.sleep(self._backoff_seconds * (2**attempt))
         raise FetchError(f"failed to fetch {path}")
 
+    async def fetch_text_from(self, bases: Sequence[str], path: str) -> str:
+        for base in bases:
+            url = base.rstrip("/") + "/" + path.lstrip("/")
+            for attempt in range(self._retries + 1):
+                try:
+                    resp = await self._client.get(url, timeout=self._timeout)
+                    if resp.status_code == 200:
+                        return resp.content.decode("utf-8")
+                except (httpx.HTTPError, UnicodeDecodeError):
+                    pass
+                if attempt < self._retries:
+                    await asyncio.sleep(self._backoff_seconds * (2**attempt))
+        raise FetchError(f"failed to fetch {path}")
+
+    async def fetch_text(self, path: str) -> str:
+        return await self.fetch_text_from(self._bases, path)
+
     async def fetch_countries_metadata(self) -> dict[str, Any]:
         return await self.fetch_json("tv/countries_metadata.json")
 

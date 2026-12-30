@@ -117,3 +117,42 @@ async def test_metadata_and_country_helpers_paths():
         "http://primary/tv/languages_metadata.json",
         "http://primary/tv/countries/cn.json",
     ]
+
+
+async def test_fetch_text_retries_and_falls_back():
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if "primary" in str(req.url):
+            return httpx.Response(500)
+        return httpx.Response(200, text="#EXTM3U\n")
+
+    f = await fetcher_for(handler)
+    text = await f.fetch_text_from(("http://primary/", "http://fallback/"), "list.m3u")
+    assert text == "#EXTM3U\n"
+    assert len([c for c in calls if "primary" in c]) == 3
+    assert calls[-1] == "http://fallback/list.m3u"
+
+
+async def test_fetch_text_invalid_utf8_tries_fallback():
+    def handler(req):
+        if "primary" in str(req.url):
+            return httpx.Response(200, content=b"\xff\xfe\xfa")
+        return httpx.Response(200, text="ok")
+
+    f = await fetcher_for(handler)
+    assert await f.fetch_text_from(("http://primary/", "http://fallback/"), "x.m3u") == "ok"
+
+
+async def test_fetch_text_all_fail_raises_and_fetch_text_uses_instance_bases():
+    def handler(req):
+        if str(req.url) == "http://primary/inst.m3u":
+            return httpx.Response(200, text="inst")
+        return httpx.Response(404)
+
+    f = await fetcher_for(handler)
+    assert await f.fetch_text("inst.m3u") == "inst"
+    f2 = await fetcher_for(handler, bases=("http://primary/",))
+    with pytest.raises(FetchError):
+        await f2.fetch_text("missing.m3u")
