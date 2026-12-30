@@ -284,3 +284,49 @@ def test_regenerate_playlist_writes_file_with_settings_flags(conn, tmp_path):
     assert "geo.m3u8" not in default_result
     assert "200.m3u8" not in default_result
     assert playlist_path.read_text(encoding="utf-8") == default_result
+
+
+def test_m3u_groups_appended_after_countries_and_use_group_title(conn):
+    insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+    fam = insert_channel(conn, nanoid="f1", country="cn", name_en="A TV", name_zh="甲台", languages=["zho"])
+    insert_stream(conn, "http://f/a.m3u8", channel_id=fam, status="ok", ever_ok=1, latency_ms=10)
+    c1 = insert_channel(conn, nanoid="m3u:1", country="m3u", name_en="B TV", name_zh="B TV",
+                        source="m3u", canonical_key="btv", group_title="央视频道")
+    insert_stream(conn, "http://m/b.m3u8", channel_id=c1, status="ok", ever_ok=1, latency_ms=5)
+    c2 = insert_channel(conn, nanoid="m3u:2", country="m3u", name_en="C TV", name_zh="C TV",
+                        source="m3u", canonical_key="ctv", group_title=None)
+    insert_stream(conn, "http://m/c.m3u8", channel_id=c2, status="ok", ever_ok=1, latency_ms=5)
+    out = build_playlist(conn, country_code=None, exclude_geo_blocked=True, output_all_streams=False)
+    groups = [l.split('group-title="')[1].split('"')[0] for l in out.splitlines() if l.startswith("#EXTINF")]
+    assert groups == ["中国", "其它", "央视频道"]
+
+
+def test_m3u_only_accessible_via_playlist_and_country_route_returns_none(conn):
+    insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+    c1 = insert_channel(conn, nanoid="m3u:1", country="m3u", name_en="B", name_zh="B",
+                        source="m3u", canonical_key="b", group_title="央视频道")
+    insert_stream(conn, "http://m/b.m3u8", channel_id=c1, status="ok", ever_ok=1, latency_ms=5)
+    assert build_playlist(conn, country_code="m3u", exclude_geo_blocked=True, output_all_streams=False) is None
+    assert build_playlist(conn, country_code="cn", exclude_geo_blocked=True, output_all_streams=False) == "#EXTM3U\n"
+
+
+def test_shared_stream_linked_by_two_sources_emitted_once(conn):
+    insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+    ch = insert_channel(conn, nanoid="f1", country="cn", name_en="A", name_zh="A")
+    sid = insert_stream(conn, "http://a/1.m3u8", channel_id=ch, status="ok", ever_ok=1, latency_ms=10)
+    conn.execute("INSERT INTO channel_streams(channel_id, stream_id, source) VALUES (?,?, 'collect')", (ch, sid))
+    conn.commit()
+    out = build_playlist(conn, country_code=None, exclude_geo_blocked=True, output_all_streams=True)
+    assert out.count("http://a/1.m3u8") == 1
+
+
+def test_merged_famelack_channel_uses_best_stream_across_sources(conn):
+    insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+    ch = insert_channel(conn, nanoid="f1", country="cn", name_en="A", name_zh="A")
+    insert_stream(conn, "http://f/slow.m3u8", channel_id=ch, status="ok", ever_ok=1, latency_ms=500)
+    fast = insert_stream(conn, "http://m/fast.m3u8", status="ok", ever_ok=1, latency_ms=50)
+    conn.execute("INSERT INTO channel_streams(channel_id, stream_id, source) VALUES (?,?, 'collect')", (ch, fast))
+    conn.commit()
+    out = build_playlist(conn, country_code=None, exclude_geo_blocked=True, output_all_streams=False)
+    assert "http://m/fast.m3u8" in out and "http://f/slow.m3u8" not in out
+    assert out.count("#EXTINF") == 1

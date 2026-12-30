@@ -39,10 +39,13 @@ def _countries(conn: sqlite3.Connection, country_code: str | None) -> list[sqlit
     ).fetchall()
 
 
+_GROUP_EXPR = "COALESCE(NULLIF(TRIM(group_title), ''), '其它')"
+
+
 def _channels(conn: sqlite3.Connection, code: str, *, exclude_geo_blocked: bool) -> list[sqlite3.Row]:
     sql = (
         "SELECT id, nanoid, name_en, name_zh, languages FROM channels "
-        "WHERE country = ? AND removed_at IS NULL AND disabled = 0"
+        "WHERE country = ? AND source = 'famelack' AND removed_at IS NULL AND disabled = 0"
     )
     if exclude_geo_blocked:
         sql += " AND is_geo_blocked = 0"
@@ -50,15 +53,68 @@ def _channels(conn: sqlite3.Connection, code: str, *, exclude_geo_blocked: bool)
     return conn.execute(sql, (code,)).fetchall()
 
 
+def _m3u_groups(conn: sqlite3.Connection, *, exclude_geo_blocked: bool) -> list[str]:
+    sql = (
+        f"SELECT {_GROUP_EXPR} AS group_title FROM channels "
+        "WHERE source = 'm3u' AND removed_at IS NULL AND disabled = 0"
+    )
+    if exclude_geo_blocked:
+        sql += " AND is_geo_blocked = 0"
+    sql += f" GROUP BY {_GROUP_EXPR} ORDER BY {_GROUP_EXPR} ASC"
+    return [row["group_title"] for row in conn.execute(sql)]
+
+
+def _m3u_channels(
+    conn: sqlite3.Connection, group_title: str, *, exclude_geo_blocked: bool
+) -> list[sqlite3.Row]:
+    sql = (
+        "SELECT id, nanoid, name_en, name_zh, languages FROM channels "
+        f"WHERE source = 'm3u' AND removed_at IS NULL AND disabled = 0 AND {_GROUP_EXPR} = ?"
+    )
+    if exclude_geo_blocked:
+        sql += " AND is_geo_blocked = 0"
+    sql += " ORDER BY name_en COLLATE NOCASE, id ASC"
+    return conn.execute(sql, (group_title,)).fetchall()
+
+
 def _stream_urls(conn: sqlite3.Connection, channel_id: int, *, all_streams: bool) -> list[str]:
     sql = (
-        "SELECT s.url FROM channel_streams cs JOIN streams s ON s.id = cs.stream_id "
-        "WHERE cs.channel_id = ? AND s.disabled = 0 AND s.ever_ok = 1 AND s.status = 'ok' "
+        "SELECT s.url FROM streams s "
+        "WHERE s.id IN (SELECT DISTINCT cs.stream_id FROM channel_streams cs WHERE cs.channel_id = ?) "
+        "AND s.disabled = 0 AND s.ever_ok = 1 AND s.status = 'ok' "
         "ORDER BY s.latency_ms IS NULL, s.latency_ms ASC, s.last_ok_at DESC, s.id ASC"
     )
     if not all_streams:
         sql += " LIMIT 1"
     return [row["url"] for row in conn.execute(sql, (channel_id,))]
+
+
+def _render_group(
+    conn: sqlite3.Connection,
+    lines: list[str],
+    channels: list[sqlite3.Row],
+    group_title: str,
+    *,
+    output_all_streams: bool,
+) -> None:
+    for channel in channels:
+        urls = _stream_urls(conn, channel["id"], all_streams=output_all_streams)
+        if not urls:
+            continue
+        name = _clean(channel["name_zh"])
+        parts = [
+            "-1",
+            f'tvg-id="{_clean(channel["nanoid"])}"',
+            f'tvg-name="{name}"',
+        ]
+        lang = _first_language(channel["languages"])
+        if lang:
+            parts.append(f'tvg-language="{_clean(lang)}"')
+        parts.append(f'group-title="{_clean(group_title)}"')
+        extinf = f'#EXTINF:{" ".join(parts)},{name}'
+        for url in urls:
+            lines.append(extinf)
+            lines.append(url)
 
 
 def build_playlist(
@@ -75,24 +131,12 @@ def build_playlist(
     lines = [_HEADER]
     for country in countries:
         country_zh = (country["name_zh"] or "").strip() or country["name_en"]
-        for channel in _channels(conn, country["code"], exclude_geo_blocked=exclude_geo_blocked):
-            urls = _stream_urls(conn, channel["id"], all_streams=output_all_streams)
-            if not urls:
-                continue
-            name = _clean(channel["name_zh"])
-            parts = [
-                "-1",
-                f'tvg-id="{_clean(channel["nanoid"])}"',
-                f'tvg-name="{name}"',
-            ]
-            lang = _first_language(channel["languages"])
-            if lang:
-                parts.append(f'tvg-language="{_clean(lang)}"')
-            parts.append(f'group-title="{_clean(country_zh)}"')
-            extinf = f'#EXTINF:{" ".join(parts)},{name}'
-            for url in urls:
-                lines.append(extinf)
-                lines.append(url)
+        channels = _channels(conn, country["code"], exclude_geo_blocked=exclude_geo_blocked)
+        _render_group(conn, lines, channels, country_zh, output_all_streams=output_all_streams)
+    if country_code is None:
+        for group_title in _m3u_groups(conn, exclude_geo_blocked=exclude_geo_blocked):
+            channels = _m3u_channels(conn, group_title, exclude_geo_blocked=exclude_geo_blocked)
+            _render_group(conn, lines, channels, group_title, output_all_streams=output_all_streams)
     return "\n".join(lines) + "\n"
 
 
