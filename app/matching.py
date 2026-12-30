@@ -12,11 +12,13 @@ _TRAD_TO_SIMP = str.maketrans({
     "龍": "龙", "麗": "丽", "財": "财", "網": "网", "導": "导", "鄉": "乡",
     "縣": "县", "區": "区", "蘇": "苏", "魯": "鲁", "遼": "辽", "寧": "宁",
     "貴": "贵", "雲": "云", "陝": "陕", "內": "内", "藍": "蓝", "標": "标",
-    "暢": "畅",
+    "暢": "畅", "門": "门", "娛": "娱", "島": "岛", "時": "时", "語": "语",
+    "書": "书", "歡": "欢", "動": "动", "夢": "梦",
 })
 
 _LATIN_QUALITY = r"(?:1080p|720p|540p|uhd|fhd|hd|sd|4k|8k)"
-_CJK_QUALITY = r"(?:高清|超清|标清|蓝光|原画|流畅)"
+# 超高清 必须排在 高清/超清 之前，避免只剥掉后半段
+_CJK_QUALITY = r"(?:超高清|高清|超清|标清|蓝光|原画|流畅)"
 _BRACKET_QUALITY = rf"[\[(（【]\s*(?:{_LATIN_QUALITY}|bd|{_CJK_QUALITY})\s*[\])）】]"
 
 # 首部画质标记：括号标签、独立或紧贴的画质词（后接字母/数字/+ 时不算，避免误伤 HDTV）
@@ -52,9 +54,14 @@ def _strip_punctuation(text: str) -> str:
 def normalize_channel_name(name: str) -> str | None:
     """返回频道名规范化 key；无效/空返回 None。"""
     text = unicodedata.normalize("NFKC", name).translate(_TRAD_TO_SIMP).casefold()
-    text = _strip_quality_markers(text)
-    text = _strip_punctuation(text)
-    return text or None
+    # 交替剥离画质标记与分隔符直到不动点：保证幂等，且 "HD。"、"HD, 1080P"
+    # 这类标记后跟空格/标点的情况也能处理
+    while True:
+        stripped = _strip_quality_markers(text)
+        cleaned = _strip_punctuation(stripped)
+        if cleaned == text:
+            return text or None
+        text = cleaned
 
 
 def channel_keys(*names: str | None) -> set[str]:
