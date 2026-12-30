@@ -88,3 +88,35 @@ def test_country_playlist_disabled_or_unknown_country_404(tmp_path):
 
         assert client.get("/playlist/us.m3u").status_code == 404
         assert client.get("/playlist/zz.m3u").status_code == 404
+
+
+def test_full_playlist_includes_m3u_group_title(tmp_path):
+    with make_client(tmp_path) as (client, _):
+        conn = db.connect(tmp_path / "fwtvgate.db")
+        try:
+            cid = insert_channel(
+                conn,
+                nanoid="m3u:g1",
+                country="m3u",
+                name_en="B台",
+                name_zh="B台",
+                source="m3u",
+                canonical_key="b",
+                group_title="央视频道",
+            )
+            insert_stream(
+                conn,
+                "http://m/1.m3u8",
+                channel_id=cid,
+                status="ok",
+                ever_ok=1,
+                latency_ms=5,
+            )
+        finally:
+            conn.close()
+
+        response = client.get("/playlist.m3u")
+        assert response.status_code == 200
+        assert 'group-title="央视频道"' in response.text
+        assert "http://m/1.m3u8" in response.text
+        assert client.get("/playlist/m3u.m3u").status_code == 404

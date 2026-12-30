@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.api.deps import get_conn, require_auth
+from app.db import M3U_COUNTRY_CODE
 
 router = APIRouter(prefix="/api/countries", dependencies=[Depends(require_auth)])
 
@@ -18,7 +19,8 @@ class CountriesPayload(BaseModel):
 def _list_countries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT code, name_en, name_zh, channel_count, enabled, last_fetched_at, fetch_status "
-        "FROM countries WHERE code != 'm3u' ORDER BY code ASC"
+        "FROM countries WHERE code != ? ORDER BY code ASC",
+        (M3U_COUNTRY_CODE,),
     ).fetchall()
     return [
         {
@@ -48,7 +50,12 @@ async def set_countries(
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> list[dict[str, Any]]:
     enabled = sorted({code.lower() for code in payload.enabled})
-    existing = {row["code"] for row in conn.execute("SELECT code FROM countries")}
+    existing = {
+        row["code"]
+        for row in conn.execute(
+            "SELECT code FROM countries WHERE code != ?", (M3U_COUNTRY_CODE,)
+        )
+    }
     unknown = [code for code in enabled if code not in existing]
     if unknown:
         raise HTTPException(

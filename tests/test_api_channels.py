@@ -152,6 +152,8 @@ def test_list_filters_and_shape(tmp_path):
             "languages": ["zho"],
             "is_geo_blocked": False,
             "disabled": False,
+            "source": "famelack",
+            "group_title": None,
             "status": "ok",
             "streams": [
                 {
@@ -539,3 +541,31 @@ def test_patch_disabled_and_errors(tmp_path):
         after_failed_patches = client.get("/api/channels").json()
         assert len(after_failed_patches) == 1
         assert after_failed_patches[0]["disabled"] is True
+
+
+def test_channels_m3u_fields_filters_and_groups_endpoint(tmp_path):
+    with make_client(tmp_path) as (client, manager):
+        login(client)
+        dbp = tmp_path / "fwtvgate.db"
+        conn = db.connect(dbp)
+        insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+        fam = insert_channel(conn, nanoid="f1", country="cn", name_en="CCTV-1", name_zh="央视一套", languages=["zho"])
+        insert_stream(conn, "http://f/1.m3u8", channel_id=fam, status="ok", ever_ok=1, latency_ms=10)
+        c1 = insert_channel(conn, nanoid="m3u:1", country="m3u", name_en="B台", name_zh="B台", source="m3u", canonical_key="b", group_title="央视频道")
+        sid = insert_stream(conn, "http://m/1.m3u8", channel_id=c1, status="ok", ever_ok=1, latency_ms=5)
+        conn.execute("INSERT INTO channel_streams(channel_id, stream_id, source) VALUES (?,?,'collect')", (c1, sid))
+        conn.commit(); conn.close()
+        all_ch = client.get("/api/channels").json()
+        by_id = {c["id"]: c for c in all_ch}
+        assert by_id[c1]["source"] == "m3u" and by_id[c1]["group_title"] == "央视频道"
+        assert by_id[fam]["source"] == "famelack" and by_id[fam]["group_title"] is None
+        assert len(by_id[c1]["streams"]) == 1  # 两条来源链接只返回一条流
+        assert client.get("/api/channels", params={"source": "m3u"}).json()[0]["id"] == c1
+        assert client.get("/api/channels", params={"source": "famelack"}).json()[0]["id"] == fam
+        assert client.get("/api/channels", params={"group": "央视频道"}).json()[0]["id"] == c1
+        assert client.get("/api/channels", params={"source": "bad"}).status_code == 400
+        assert client.get("/api/channels", params={"country": "m3u"}).json() == []
+        groups = client.get("/api/channel-groups").json()
+        assert groups == [{"title": "央视频道", "channel_count": 1}]
+        client.post("/api/auth/logout")
+        assert client.get("/api/channel-groups").status_code == 401

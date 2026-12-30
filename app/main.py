@@ -131,6 +131,7 @@ def create_app(
     app.include_router(auth_api.router)
     app.include_router(countries_api.router)
     app.include_router(channels_api.router)
+    app.include_router(channels_api.groups_router)
     app.include_router(streams_api.router)
     app.include_router(playlist_api.router)
     app.include_router(system_api.router)

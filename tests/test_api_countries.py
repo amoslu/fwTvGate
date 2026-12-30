@@ -90,3 +90,11 @@ def test_put_countries_unknown_code_returns_400(tmp_path):
         assert resp.status_code == 400
         assert manager.requests == []
         assert _country_rows(tmp_path) == [("cn", 1), ("hk", 1), ("tw", 1)]
+
+
+def test_countries_hide_m3u_sentinel_and_reject_enabling_it(tmp_path):
+    with make_client(tmp_path) as (client, manager):
+        login(client)
+        codes = [c["code"] for c in client.get("/api/countries").json()]
+        assert "m3u" not in codes
+        assert client.put("/api/countries", json={"enabled": ["m3u"]}).status_code == 400
