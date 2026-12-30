@@ -18,7 +18,7 @@ class CountriesPayload(BaseModel):
 def _list_countries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT code, name_en, name_zh, channel_count, enabled, last_fetched_at, fetch_status "
-        "FROM countries ORDER BY code ASC"
+        "FROM countries WHERE code != 'm3u' ORDER BY code ASC"
     ).fetchall()
     return [
         {

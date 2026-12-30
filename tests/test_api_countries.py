@@ -9,7 +9,7 @@ def _country_rows(tmp_path):
     try:
         return [
             (row["code"], row["enabled"])
-            for row in conn.execute("SELECT code, enabled FROM countries ORDER BY code")
+            for row in conn.execute("SELECT code, enabled FROM countries WHERE code != 'm3u' ORDER BY code")
         ]
     finally:
         conn.close()

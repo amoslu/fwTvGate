@@ -63,14 +63,17 @@ def insert_country(conn, code, *, name_en="", name_zh="", enabled=1):
 
 def insert_channel(conn, *, nanoid, country, name_en, name_zh=None, name_zh_manual=None,
                    disabled=0, is_geo_blocked=0, languages=None, removed_at=None,
-                   translation_source="none") -> int:
+                   translation_source="none", source="famelack", group_title=None,
+                   canonical_key=None) -> int:
     cur = conn.execute(
         "INSERT INTO channels(nanoid, country, name_en, name_zh, name_zh_manual, translation_source, "
-        "languages, is_geo_blocked, disabled, first_seen_at, last_seen_at, removed_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "languages, is_geo_blocked, disabled, first_seen_at, last_seen_at, removed_at, "
+        "source, group_title, canonical_key) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (nanoid, country, name_en, name_zh or name_en, name_zh_manual, translation_source,
          json.dumps(languages or []), is_geo_blocked, disabled,
-         "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00", removed_at),
+         "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00", removed_at,
+         source, group_title, canonical_key),
     )
     conn.commit()
     return cur.lastrowid
@@ -78,7 +81,7 @@ def insert_channel(conn, *, nanoid, country, name_en, name_zh=None, name_zh_manu
 
 def insert_stream(conn, url, *, channel_id=None, disabled=0, status="unknown",
                   consecutive_failures=0, ever_ok=0, last_checked_at=None, last_ok_at=None,
-                  latency_ms=None, last_error=None) -> int:
+                  latency_ms=None, last_error=None, source="famelack") -> int:
     h = hashlib.sha256(url.encode()).hexdigest()
     cur = conn.execute(
         "INSERT INTO streams(url, url_hash, disabled, status, consecutive_failures, ever_ok, "
@@ -88,6 +91,9 @@ def insert_stream(conn, url, *, channel_id=None, disabled=0, status="unknown",
     )
     sid = cur.lastrowid
     if channel_id is not None:
-        conn.execute("INSERT OR IGNORE INTO channel_streams(channel_id, stream_id) VALUES (?,?)", (channel_id, sid))
+        conn.execute(
+            "INSERT OR IGNORE INTO channel_streams(channel_id, stream_id, source) VALUES (?,?,?)",
+            (channel_id, sid, source),
+        )
     conn.commit()
     return sid

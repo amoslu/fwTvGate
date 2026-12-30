@@ -174,7 +174,7 @@ def test_get_conn_dependency_opens_and_closes_connection(tmp_path):
     with TestClient(app) as client:
         resp = client.get("/api/db-check")
         assert resp.status_code == 200
-        assert resp.json() == {"countries": 3}
+        assert resp.json() == {"countries": 4}
 
     assert len(captured) == 1
     with pytest.raises(sqlite3.ProgrammingError):
@@ -205,7 +205,7 @@ async def test_get_conn_works_in_async_routes_and_concurrent_requests(tmp_path):
             # opened the dependency's sqlite3 connection.
             resp = await client.get("/api/db-async")
             assert resp.status_code == 200
-            assert resp.json() == {"countries": 3}
+            assert resp.json() == {"countries": 4}
 
             async def call(path: str):
                 r = await client.get(path)
@@ -214,7 +214,7 @@ async def test_get_conn_works_in_async_routes_and_concurrent_requests(tmp_path):
             paths = ["/api/db-async", "/api/db-sync"] * 6
             results = await asyncio.gather(*(call(path) for path in paths))
 
-    assert results == [(200, {"countries": 3})] * len(paths)
+    assert results == [(200, {"countries": 4})] * len(paths)
 
 
 def test_llm_enabled_creates_client_and_closes_it(tmp_path):
