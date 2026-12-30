@@ -4,6 +4,7 @@ import { onMounted, reactive, ref } from "vue";
 import { api, ApiError } from "../api";
 import type {
   Channel,
+  ChannelGroup,
   ChannelStatus,
   Country,
   Stream,
@@ -11,9 +12,11 @@ import type {
 } from "../types";
 
 const countries = ref<Country[]>([]);
+const groups = ref<ChannelGroup[]>([]);
 const channels = ref<Channel[]>([]);
 
 const filterCountry = ref("");
+const filterGroup = ref("");
 const filterStatus = ref("");
 const filterQ = ref("");
 const filterGeo = ref("");
@@ -57,9 +60,15 @@ function isManual(ch: Channel): boolean {
   return ch.name_zh_manual !== null || ch.translation_source === "manual";
 }
 
+function countryName(code: string): string {
+  const country = countries.value.find((c) => c.code === code);
+  return country?.name_zh || country?.name_en || code;
+}
+
 function buildQuery(): string {
   const params = new URLSearchParams();
   if (filterCountry.value) params.set("country", filterCountry.value);
+  if (filterGroup.value) params.set("group", filterGroup.value);
   if (filterStatus.value) params.set("status", filterStatus.value);
   const needle = filterQ.value.trim();
   if (needle) params.set("q", needle);
@@ -75,6 +84,14 @@ async function loadCountries() {
     countries.value = await api<Country[]>("/api/countries");
   } catch (e) {
     error.value = errorText(e, "加载国家列表失败");
+  }
+}
+
+async function loadGroups() {
+  try {
+    groups.value = await api<ChannelGroup[]>("/api/channel-groups");
+  } catch (e) {
+    error.value = errorText(e, "加载分组列表失败");
   }
 }
 
@@ -176,7 +193,7 @@ function toggleExpanded(id: number) {
 }
 
 onMounted(async () => {
-  await Promise.all([loadCountries(), loadChannels()]);
+  await Promise.all([loadCountries(), loadGroups(), loadChannels()]);
 });
 </script>
 
@@ -189,6 +206,12 @@ onMounted(async () => {
         <option value="">全部国家</option>
         <option v-for="c in countries" :key="c.code" :value="c.code">
           {{ c.name_zh || c.name_en }} ({{ c.code }})
+        </option>
+      </select>
+      <select v-model="filterGroup" aria-label="分组">
+        <option value="">全部分组</option>
+        <option v-for="g in groups" :key="g.title" :value="g.title">
+          {{ g.title }} ({{ g.channel_count }})
         </option>
       </select>
       <select v-model="filterStatus" aria-label="状态">
@@ -215,7 +238,7 @@ onMounted(async () => {
         <tr>
           <th>英文名</th>
           <th>译文</th>
-          <th>国家</th>
+          <th>分组</th>
           <th>状态</th>
           <th>操作</th>
         </tr>
@@ -259,7 +282,13 @@ onMounted(async () => {
                 </span>
               </div>
             </td>
-            <td>{{ ch.country }}</td>
+            <td>
+              {{
+                ch.source === "m3u"
+                  ? ch.group_title || "其它"
+                  : countryName(ch.country)
+              }}
+            </td>
             <td :class="`status-${ch.status}`">
               {{ channelStatusLabels[ch.status] ?? ch.status }}
             </td>

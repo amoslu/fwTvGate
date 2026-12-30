@@ -34,6 +34,7 @@ const runState = computed(() => {
 });
 
 const lastRun = computed(() => status.value?.last_run ?? null);
+const m3uSummary = computed(() => lastRun.value?.summary?.m3u ?? null);
 
 function triggerLabel(value: string | null): string {
   if (!value) return "—";
@@ -213,6 +214,22 @@ onUnmounted(() => {
           </dd>
           <dt>播放列表大小</dt>
           <dd>{{ formatBytes(lastRun.summary.playlist_bytes) }}</dd>
+          <template v-if="m3uSummary">
+            <dt>M3U 源</dt>
+            <dd>
+              成功 {{ m3uSummary.feeds_ok }}
+              <template v-if="m3uSummary.feeds_failed.length > 0">
+                ，失败：{{ m3uSummary.feeds_failed.join(", ") }}
+              </template>
+              ；条目 {{ m3uSummary.entries }}（过滤 vod
+              {{ m3uSummary.filtered_vod }} / youtube
+              {{ m3uSummary.filtered_youtube }} / invalid
+              {{ m3uSummary.filtered_invalid }}）；新建
+              {{ m3uSummary.created }} / 合并 {{ m3uSummary.merged }} /
+              移除 {{ m3uSummary.removed_channels }}；新增线路
+              {{ m3uSummary.links_added }}
+            </dd>
+          </template>
         </template>
         <template v-if="runErrors(lastRun).length > 0">
           <dt>错误</dt>

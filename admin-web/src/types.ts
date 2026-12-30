@@ -37,8 +37,15 @@ export interface Channel {
   languages: string[];
   is_geo_blocked: boolean;
   disabled: boolean;
+  source: "famelack" | "m3u";
+  group_title: string | null;
   status: ChannelStatus;
   streams: Stream[];
+}
+
+export interface ChannelGroup {
+  title: string;
+  channel_count: number;
 }
 
 export interface RunSummary {
@@ -63,6 +70,18 @@ export interface RunSummary {
     checked: number;
     ok: number;
     failed: number;
+  };
+  m3u?: {
+    feeds_ok: number;
+    feeds_failed: string[];
+    entries: number;
+    filtered_vod: number;
+    filtered_youtube: number;
+    filtered_invalid: number;
+    created: number;
+    merged: number;
+    removed_channels: number;
+    links_added: number;
   };
   playlist_bytes: number;
   errors: string[];
