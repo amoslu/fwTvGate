@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,14 @@ import httpx
 from app import db
 from app.country_names import load_country_names_zh
 from app.fetcher import FetchError, Fetcher
+from app.m3u import (
+    DEFAULT_M3U_FEEDS,
+    M3UEntry,
+    M3UFeed,
+    M3UParseError,
+    apply_m3u_feeds,
+    parse_m3u,
+)
 from app.playlist import regenerate_playlist
 from app.prober import probe_and_record, select_stream_ids_for_probe
 from app.settings import get_settings
@@ -252,6 +260,7 @@ async def run_refresh_pipeline(
     probe_client: httpx.AsyncClient,
     trigger: str,
     now: Callable[[], str] = now_iso,
+    m3u_feeds: Sequence[M3UFeed] = DEFAULT_M3U_FEEDS,
 ) -> dict[str, Any]:
     run_id: int | None = None
     status = "failed"
@@ -262,6 +271,18 @@ async def run_refresh_pipeline(
     translation = {"missing": 0, "translated": 0, "failed": 0, "skipped": 0}
     probe = {"checked": 0, "ok": 0, "failed": 0}
     playlist_bytes = 0
+    m3u_summary: dict[str, Any] = {
+        "feeds_ok": 0,
+        "feeds_failed": [],
+        "entries": 0,
+        "filtered_vod": 0,
+        "filtered_youtube": 0,
+        "filtered_invalid": 0,
+        "created": 0,
+        "merged": 0,
+        "removed_channels": 0,
+        "links_added": 0,
+    }
 
     conn: sqlite3.Connection | None = None
     try:
@@ -275,83 +296,143 @@ async def run_refresh_pipeline(
         conn.commit()
         settings = get_settings(conn)
 
-        countries_meta = validate_countries_metadata(await fetcher.fetch_countries_metadata())
-        languages_meta = await fetcher.fetch_languages_metadata()
-        if not isinstance(languages_meta, dict):
-            raise InvalidPayloadError("languages metadata must be an object")
-
-        zh_names = load_country_names_zh()
-        existing_zh = {
-            row["code"]: row["name_zh"]
-            for row in conn.execute("SELECT code, name_zh FROM countries").fetchall()
-        }
-        for raw_code, meta in countries_meta.items():
-            code = raw_code.lower()
-            name_en = meta["country"]
-            name_zh = zh_names.get(code) or (existing_zh.get(code) or "").strip() or name_en
-            upsert_country(
-                conn,
-                code=code,
-                name_en=name_en,
-                name_zh=name_zh,
-                channel_count=meta["channelCount"],
-            )
-
-        enabled_codes = [
-            row["code"]
-            for row in conn.execute("SELECT code FROM countries WHERE enabled = 1 ORDER BY code ASC")
-        ]
-        for code in enabled_codes:
-            try:
-                payload = await fetcher.fetch_country(code)
-                entries, skipped = validate_channel_entries(payload)
-            except (FetchError, InvalidPayloadError) as exc:
-                errors.append(f"country {code}: {type(exc).__name__}: {exc}")
-                countries_failed.append(code)
-                conn.execute(
-                    "UPDATE countries SET fetch_status = 'error', last_fetched_at = ? WHERE code = ?",
-                    (now_str, code),
+        famelack_failed = False
+        try:
+            countries_meta = validate_countries_metadata(await fetcher.fetch_countries_metadata())
+            languages_meta = await fetcher.fetch_languages_metadata()
+            if not isinstance(languages_meta, dict):
+                raise InvalidPayloadError("languages metadata must be an object")
+        except (FetchError, InvalidPayloadError) as exc:
+            famelack_failed = True
+            errors.append(f"{type(exc).__name__}: {exc}")
+        else:
+            zh_names = load_country_names_zh()
+            existing_zh = {
+                row["code"]: row["name_zh"]
+                for row in conn.execute("SELECT code, name_zh FROM countries").fetchall()
+            }
+            for raw_code, meta in countries_meta.items():
+                code = raw_code.lower()
+                name_en = meta["country"]
+                name_zh = zh_names.get(code) or (existing_zh.get(code) or "").strip() or name_en
+                upsert_country(
+                    conn,
+                    code=code,
+                    name_en=name_en,
+                    name_zh=name_zh,
+                    channel_count=meta["channelCount"],
                 )
-                conn.commit()
-                continue
-            result = apply_country_channels(conn, code, entries, skipped=skipped, now=now_str)
-            countries_fetched += 1
-            ingest["added"] += result.added
-            ingest["updated"] += result.updated
-            ingest["removed"] += result.removed
-            ingest["skipped"] += result.skipped
 
-        pending_names = [
-            row["name_en"]
-            for row in conn.execute(
-                "SELECT DISTINCT ch.name_en FROM channels ch "
-                "JOIN countries co ON co.code = ch.country "
-                "WHERE ch.removed_at IS NULL AND co.enabled = 1 AND ch.translation_source = 'none'"
+            enabled_codes = [
+                row["code"]
+                for row in conn.execute(
+                    "SELECT code FROM countries WHERE enabled = 1 ORDER BY code ASC"
+                )
+            ]
+            for code in enabled_codes:
+                try:
+                    payload = await fetcher.fetch_country(code)
+                    entries, skipped = validate_channel_entries(payload)
+                except (FetchError, InvalidPayloadError) as exc:
+                    errors.append(f"country {code}: {type(exc).__name__}: {exc}")
+                    countries_failed.append(code)
+                    conn.execute(
+                        "UPDATE countries SET fetch_status = 'error', last_fetched_at = ? "
+                        "WHERE code = ?",
+                        (now_str, code),
+                    )
+                    conn.commit()
+                    continue
+                result = apply_country_channels(conn, code, entries, skipped=skipped, now=now_str)
+                countries_fetched += 1
+                ingest["added"] += result.added
+                ingest["updated"] += result.updated
+                ingest["removed"] += result.removed
+                ingest["skipped"] += result.skipped
+
+        feeds_failed: list[str] = []
+        feed_entries: list[tuple[str, list[M3UEntry]]] = []
+        if m3u_feeds:
+            semaphore = asyncio.Semaphore(8)
+
+            async def _fetch_feed(feed: M3UFeed) -> str:
+                async with semaphore:
+                    return await fetcher.fetch_text_from(feed.bases, feed.path)
+
+            outcomes = await asyncio.gather(
+                *(_fetch_feed(feed) for feed in m3u_feeds), return_exceptions=True
             )
-        ]
-        translated = await translate_missing(conn, pending_names, llm)
-        for key in translation:
-            translation[key] = int(translated.get(key, 0))
-        refresh_channel_names(conn)
+            for feed, outcome in zip(m3u_feeds, outcomes):
+                if isinstance(outcome, BaseException):
+                    if not isinstance(outcome, FetchError):
+                        raise outcome
+                    errors.append(
+                        f"m3u feed {feed.feed_id}: {type(outcome).__name__}: {outcome}"
+                    )
+                    feeds_failed.append(feed.feed_id)
+                    continue
+                try:
+                    feed_m3u_entries = parse_m3u(outcome)
+                except M3UParseError as exc:
+                    errors.append(f"m3u feed {feed.feed_id}: {type(exc).__name__}: {exc}")
+                    feeds_failed.append(feed.feed_id)
+                    continue
+                feed_entries.append((feed.feed_id, feed_m3u_entries))
+        if feed_entries:
+            m3u_result = apply_m3u_feeds(conn, feed_entries, now=now_str)
+            m3u_summary["feeds_ok"] = m3u_result.feeds_ok
+            for key in (
+                "entries",
+                "filtered_vod",
+                "filtered_youtube",
+                "filtered_invalid",
+                "created",
+                "merged",
+                "removed_channels",
+                "links_added",
+            ):
+                m3u_summary[key] = int(getattr(m3u_result, key))
+        m3u_summary["feeds_failed"] = feeds_failed
 
-        stream_ids = select_stream_ids_for_probe(
-            conn, ttl_hours=settings.probe_ttl_hours, now=now_str
-        )
-        probed = await probe_and_record(
-            conn,
-            stream_ids,
-            probe_client,
-            timeout=settings.probe_timeout_seconds,
-            user_agent=settings.user_agent,
-            concurrency=settings.probe_concurrency,
-            threshold=settings.failure_threshold,
-        )
-        for key in probe:
-            probe[key] = int(probed.get(key, 0))
+        if famelack_failed and not feed_entries:
+            status = "failed"
+        else:
+            pending_names = [
+                row["name_en"]
+                for row in conn.execute(
+                    "SELECT DISTINCT ch.name_en FROM channels ch "
+                    "JOIN countries co ON co.code = ch.country "
+                    "WHERE ch.removed_at IS NULL AND co.enabled = 1 "
+                    "AND ch.translation_source = 'none' AND ch.source = 'famelack'"
+                )
+            ]
+            translated = await translate_missing(conn, pending_names, llm)
+            for key in translation:
+                translation[key] = int(translated.get(key, 0))
+            refresh_channel_names(conn)
 
-        content = regenerate_playlist(conn, settings, data_dir)
-        playlist_bytes = len(content.encode("utf-8"))
-        status = "partial" if countries_failed else "success"
+            stream_ids = select_stream_ids_for_probe(
+                conn, ttl_hours=settings.probe_ttl_hours, now=now_str
+            )
+            probed = await probe_and_record(
+                conn,
+                stream_ids,
+                probe_client,
+                timeout=settings.probe_timeout_seconds,
+                user_agent=settings.user_agent,
+                concurrency=settings.probe_concurrency,
+                threshold=settings.failure_threshold,
+            )
+            for key in probe:
+                probe[key] = int(probed.get(key, 0))
+
+            content = regenerate_playlist(conn, settings, data_dir)
+            playlist_bytes = len(content.encode("utf-8"))
+            status = (
+                "partial"
+                if (famelack_failed or countries_failed or m3u_summary["feeds_failed"])
+                else "success"
+            )
     except Exception as exc:
         status = "failed"
         errors.append(f"{type(exc).__name__}: {exc}")
@@ -369,6 +450,7 @@ async def run_refresh_pipeline(
             "probe": probe,
             "playlist_bytes": playlist_bytes,
             "errors": errors,
+            "m3u": m3u_summary,
         }
         if conn is not None:
             try:

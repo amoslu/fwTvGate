@@ -69,6 +69,7 @@ class PipelineHarness:
         metadata=None,
         languages_payload=None,
         streams=None,
+        m3u_feeds=(),
     ):
         self.db_path = tmp_path / "app.db"
         self.data_dir = tmp_path / "data"
@@ -87,6 +88,8 @@ class PipelineHarness:
         self.streams = DEFAULT_STREAMS if streams is None else streams
         self.metadata_status: int | None = None
         self.country_status: dict[str, int] = {}
+        self.m3u_feeds = m3u_feeds
+        self.m3u_payloads: dict[str, str] = {}
         self.clock = now_iso
         self.probe_calls: list[str] = []
 
@@ -111,6 +114,8 @@ class PipelineHarness:
             if status is not None:
                 return httpx.Response(status)
             return httpx.Response(200, json=self.countries.get(cc, []))
+        if path in self.m3u_payloads:
+            return httpx.Response(200, text=self.m3u_payloads[path])
         return httpx.Response(404)
 
     def _probe_handler(self, request: httpx.Request) -> httpx.Response:
@@ -132,6 +137,7 @@ class PipelineHarness:
             probe_client=self.probe_client,
             trigger=trigger,
             now=self.clock,
+            m3u_feeds=self.m3u_feeds,
         )
 
     def query(self, sql, params=()):
@@ -196,6 +202,7 @@ async def test_full_run_ingest_translate_probe_and_playlist(tmp_path):
         "probe",
         "playlist_bytes",
         "errors",
+        "m3u",
     }
     assert summary["status"] == "success"
     assert summary["trigger"] == "manual"
@@ -536,3 +543,132 @@ def test_has_successful_run_statuses(tmp_path):
         assert has_successful_run(conn) is True
     finally:
         conn.close()
+
+
+async def test_collect_feed_merges_creates_filters_and_plays(tmp_path):
+    from app.m3u import M3UFeed
+    m3u_text = (
+        "#EXTM3U\n"
+        '#EXTINF:-1 tvg-name="CCTV1" group-title="央视频道",CCTV-1\n'
+        "http://streams.test/m3u-cctv1.m3u8\n"
+        '#EXTINF:-1 tvg-name="NEWTV" group-title="港澳台频道",NEWTV\n'
+        "http://streams.test/m3u-newtv.m3u8\n"
+        '#EXTINF:-1 tvg-name="CNY2024" group-title="其他频道",春晚2024\n'
+        "http://streams.test/vod.mp4\n"
+        '#EXTINF:-1 tvg-name="YT" group-title="其他频道",YT\n'
+        "https://www.youtube.com/watch?v=x\n"
+        '#EXTINF:-1 tvg-name="🔴" group-title="其他频道",🔴\n'
+        "http://streams.test/sym.m3u8\n"
+    )
+    h = PipelineHarness(
+        tmp_path,
+        streams={CCTV_STREAM: "#EXTM3U\n", ALPHA_STREAM: "#EXTM3U\n",
+                 "http://streams.test/m3u-cctv1.m3u8": "#EXTM3U\n",
+                 "http://streams.test/m3u-newtv.m3u8": "#EXTM3U\n"},
+        m3u_feeds=(M3UFeed("collect", ("http://upstream.test/",), "collect.m3u"),),
+    )
+    h.m3u_payloads = {"/collect.m3u": m3u_text}
+    summary = await h.run(trigger="manual")
+    assert summary["status"] == "success"
+    assert summary["m3u"]["feeds_ok"] == 1 and summary["m3u"]["feeds_failed"] == []
+    assert summary["m3u"]["entries"] == 5
+    assert (summary["m3u"]["filtered_vod"], summary["m3u"]["filtered_youtube"], summary["m3u"]["filtered_invalid"]) == (1, 1, 1)
+    assert (summary["m3u"]["created"], summary["m3u"]["merged"]) == (1, 1)
+    # CCTV-1 频道合并了 famelack 与 collect 两条线路
+    cctv = h.query_one("SELECT id FROM channels WHERE name_en='CCTV-1'")
+    assert h.query("SELECT COUNT(*) c FROM channel_streams WHERE channel_id=?", (cctv["id"],))[0]["c"] == 2
+    playlist = h.playlist_path().read_text(encoding="utf-8")
+    assert "group-title=\"中国\"" in playlist and "group-title=\"港澳台频道\"" in playlist
+    assert "http://streams.test/m3u-newtv.m3u8" in playlist
+    assert "春晚2024" not in playlist and "youtube" not in playlist
+
+
+async def test_metadata_failure_with_m3u_success_is_partial_and_updates_playlist(tmp_path):
+    from app.m3u import M3UFeed
+    h = PipelineHarness(
+        tmp_path,
+        streams={"http://streams.test/m3u-newtv.m3u8": "#EXTM3U\n"},
+        m3u_feeds=(M3UFeed("collect", ("http://upstream.test/",), "collect.m3u"),),
+    )
+    await h.run()
+    h.metadata_status = 500
+    h.m3u_payloads = {"/collect.m3u": '#EXTM3U\n#EXTINF:-1 tvg-name="NEWTV" group-title="港澳台频道",NEWTV\nhttp://streams.test/m3u-newtv.m3u8\n'}
+    summary = await h.run()
+    assert summary["status"] == "partial"
+    assert summary["m3u"]["feeds_ok"] == 1
+    assert "港澳台频道" in h.playlist_path().read_text(encoding="utf-8")
+
+
+async def test_feed_failure_keeps_old_links_and_marks_partial(tmp_path):
+    from app.m3u import M3UFeed
+    feeds = (M3UFeed("collect", ("http://upstream.test/",), "collect.m3u"),
+             M3UFeed("herbert:cn", ("http://upstream.test/",), "herbert-cn.m3u"))
+    h = PipelineHarness(
+        tmp_path,
+        streams={"http://streams.test/a.m3u8": "#EXTM3U\n", "http://streams.test/b.m3u8": "#EXTM3U\n"},
+        m3u_feeds=feeds,
+    )
+    h.m3u_payloads = {
+        "/collect.m3u": '#EXTM3U\n#EXTINF:-1 tvg-name="A" group-title="央视频道",A\nhttp://streams.test/a.m3u8\n',
+        "/herbert-cn.m3u": '#EXTM3U\n#EXTINF:-1 tvg-name="B" group-title="其它",B\nhttp://streams.test/b.m3u8\n',
+    }
+    await h.run()
+    # 第二轮 collect 500，herbert 正常空列表；A 的旧线路必须保留
+    h.m3u_payloads = {"/herbert-cn.m3u": "#EXTM3U\n"}
+    orig = h._fetch_handler
+    def handler(req):
+        if req.url.path == "/collect.m3u":
+            return httpx.Response(500)
+        return orig(req)
+    h._fetch_client = make_client(handler)
+    h.fetcher = Fetcher(("http://upstream.test/",), h._fetch_client, retries=2, backoff_seconds=0)
+    summary = await h.run()
+    assert summary["status"] == "partial"
+    assert summary["m3u"]["feeds_failed"] == ["collect"]
+    assert h.query("SELECT removed_at FROM channels WHERE name_en='A'")[0]["removed_at"] is None
+    assert h.query("SELECT removed_at FROM channels WHERE name_en='B'")[0]["removed_at"] is not None
+
+
+async def test_m3u_channel_names_not_sent_to_llm(tmp_path):
+    from app.m3u import M3UFeed
+    sent_names = []
+    def llm_handler(request):
+        body = json.loads(request.content)
+        sent_names.extend(json.loads(body["messages"][1]["content"]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+    llm = LlmClient("http://llm.test/v1", "key", "model-x", make_client(llm_handler))
+    h = PipelineHarness(
+        tmp_path,
+        countries_payload={"cn": [channel("zeta", "Zeta TV", "http://streams.test/z.m3u8")]},
+        metadata={"CN": {"country": "China", "channelCount": 1}},
+        streams={"http://streams.test/z.m3u8": "#EXTM3U\n", "http://streams.test/m.m3u8": "#EXTM3U\n"},
+        m3u_feeds=(M3UFeed("collect", ("http://upstream.test/",), "collect.m3u"),),
+    )
+    h.m3u_payloads = {"/collect.m3u": '#EXTM3U\n#EXTINF:-1 tvg-name="OnlyM3U" group-title="央视频道",OnlyM3U\nhttp://streams.test/m.m3u8\n'}
+    summary = await h.run(llm=llm)
+    assert summary["status"] == "success"
+    assert sent_names == ["Zeta TV"]
+
+
+async def test_m3u_parse_error_keeps_old_data_and_marks_partial(tmp_path):
+    from app.m3u import M3UFeed
+    h = PipelineHarness(
+        tmp_path,
+        streams={"http://streams.test/a.m3u8": "#EXTM3U\n"},
+        m3u_feeds=(M3UFeed("collect", ("http://upstream.test/",), "collect.m3u"),),
+    )
+    h.m3u_payloads = {
+        "/collect.m3u": '#EXTM3U\n#EXTINF:-1 tvg-name="A" group-title="央视频道",A\nhttp://streams.test/a.m3u8\n',
+    }
+    first = await h.run()
+    assert first["status"] == "success"
+
+    h.m3u_payloads = {"/collect.m3u": "not an m3u playlist\n"}
+    summary = await h.run()
+
+    assert summary["status"] == "partial"
+    assert summary["m3u"]["feeds_ok"] == 0
+    assert summary["m3u"]["feeds_failed"] == ["collect"]
+    assert any("m3u feed collect: M3UParseError" in err for err in summary["errors"])
+    assert h.query("SELECT removed_at FROM channels WHERE name_en='A'")[0]["removed_at"] is None
+    assert "http://streams.test/a.m3u8" in h.playlist_path().read_text(encoding="utf-8")
