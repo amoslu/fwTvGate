@@ -145,7 +145,9 @@ def _url_hash(url: str) -> str:
     return hashlib.sha256(url.encode()).hexdigest()
 
 
-def _sync_channel_streams(conn: sqlite3.Connection, channel_id: int, urls: list[str]) -> None:
+def _sync_channel_streams(
+    conn: sqlite3.Connection, channel_id: int, urls: list[str], *, source: str = "famelack"
+) -> None:
     stream_ids: list[int] = []
     for url in urls:
         url_hash = _url_hash(url)
@@ -156,18 +158,22 @@ def _sync_channel_streams(conn: sqlite3.Connection, channel_id: int, urls: list[
         )
         stream_id = conn.execute("SELECT id FROM streams WHERE url_hash = ?", (url_hash,)).fetchone()["id"]
         conn.execute(
-            "INSERT OR IGNORE INTO channel_streams(channel_id, stream_id) VALUES (?, ?)",
-            (channel_id, stream_id),
+            "INSERT OR IGNORE INTO channel_streams(channel_id, stream_id, source) VALUES (?, ?, ?)",
+            (channel_id, stream_id, source),
         )
         stream_ids.append(stream_id)
     if stream_ids:
         placeholders = ",".join("?" for _ in stream_ids)
         conn.execute(
-            f"DELETE FROM channel_streams WHERE channel_id = ? AND stream_id NOT IN ({placeholders})",
-            (channel_id, *stream_ids),
+            f"DELETE FROM channel_streams WHERE channel_id = ? AND source = ? "
+            f"AND stream_id NOT IN ({placeholders})",
+            (channel_id, source, *stream_ids),
         )
     else:
-        conn.execute("DELETE FROM channel_streams WHERE channel_id = ?", (channel_id,))
+        conn.execute(
+            "DELETE FROM channel_streams WHERE channel_id = ? AND source = ?",
+            (channel_id, source),
+        )
 
 
 def apply_country_channels(

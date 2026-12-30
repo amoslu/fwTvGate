@@ -457,3 +457,22 @@ def test_empty_entries_removes_all_channels_of_country(conn):
     playlist = build_playlist(conn, country_code="cn", exclude_geo_blocked=False, output_all_streams=False)
     assert playlist == "#EXTM3U\n"
     assert "http://a" not in playlist
+
+
+def test_famelack_link_cleanup_preserves_m3u_links(conn):
+    insert_country(conn, "cn", name_en="China", name_zh="中国", enabled=1)
+    entries, _ = validate_channel_entries([{"nanoid": "n1", "name": "A", "sources": {"streams": ["http://a/1", "http://a/2"]}}])
+    apply_country_channels(conn, "cn", entries, skipped=0, now=NOW)
+    cid = conn.execute("SELECT id FROM channels WHERE nanoid='n1'").fetchone()["id"]
+    # 额外挂一条 collect 来源的线路
+    s2 = insert_stream(conn, "http://m3u/only")
+    conn.execute("INSERT INTO channel_streams(channel_id, stream_id, source) VALUES (?,?,'collect')", (cid, s2))
+    conn.commit()
+    # 下一轮 famelack 只保留 http://a/1
+    entries2, _ = validate_channel_entries([{"nanoid": "n1", "name": "A", "sources": {"streams": ["http://a/1"]}}])
+    apply_country_channels(conn, "cn", entries2, skipped=0, now=LATER)
+    rows = conn.execute(
+        "SELECT s.url, cs.source FROM channel_streams cs JOIN streams s ON s.id=cs.stream_id WHERE cs.channel_id=? ORDER BY s.url",
+        (cid,),
+    ).fetchall()
+    assert {(r["url"], r["source"]) for r in rows} == {("http://a/1", "famelack"), ("http://m3u/only", "collect")}
