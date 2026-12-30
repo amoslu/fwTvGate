@@ -233,6 +233,18 @@ def test_select_stream_ids_ttl_boundary_and_filters(conn):
     assert ids_later == [due, fresh, stale, shared_live]
 
 
+def test_select_includes_m3u_channel_even_though_sentinel_country_disabled(conn):
+    insert_country(conn, "m3u", name_en="M3U", name_zh="M3U", enabled=0)
+    insert_country(conn, "us", name_en="US", name_zh="美国", enabled=0)
+    m3u_ch = insert_channel(conn, nanoid="m3u:1", country="m3u", name_en="台", source="m3u",
+                            canonical_key="台", group_title="央视频道")
+    us_ch = insert_channel(conn, nanoid="u1", country="us", name_en="US TV", source="famelack")
+    s1 = insert_stream(conn, "http://m3u/1.m3u8", channel_id=m3u_ch)
+    s2 = insert_stream(conn, "http://us/1.m3u8", channel_id=us_ch)
+    assert select_stream_ids_for_probe(conn, ttl_hours=6, now="2026-01-01T06:00:00+00:00") == [s1]
+    assert s2 not in select_stream_ids_for_probe(conn, ttl_hours=6, now="2026-01-01T06:00:00+00:00")
+
+
 async def test_probe_and_record_updates_db(conn):
     ch1 = insert_channel(conn, nanoid="a1", country="cn", name_en="Alpha")
     ch2 = insert_channel(conn, nanoid="a2", country="cn", name_en="Beta")

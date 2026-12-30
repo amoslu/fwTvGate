@@ -109,7 +109,7 @@ def select_stream_ids_for_probe(
         JOIN countries co ON co.code = c.country
         WHERE s.disabled = 0
           AND c.removed_at IS NULL
-          AND co.enabled = 1
+          AND (c.source = 'm3u' OR co.enabled = 1)
           AND (s.last_checked_at IS NULL OR s.last_checked_at < ?)
         ORDER BY s.id
         """,
