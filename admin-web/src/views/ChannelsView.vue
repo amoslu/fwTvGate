@@ -67,7 +67,9 @@ function countryName(code: string): string {
 
 function buildQuery(): string {
   const params = new URLSearchParams();
-  if (filterCountry.value) params.set("country", filterCountry.value);
+  if (filterCountry.value && !filterGroup.value) {
+    params.set("country", filterCountry.value);
+  }
   if (filterGroup.value) params.set("group", filterGroup.value);
   if (filterStatus.value) params.set("status", filterStatus.value);
   const needle = filterQ.value.trim();
@@ -202,14 +204,22 @@ onMounted(async () => {
     <h1>频道</h1>
 
     <form class="filters" @submit.prevent="loadChannels">
-      <select v-model="filterCountry" aria-label="国家">
+      <select
+        v-model="filterCountry"
+        aria-label="国家"
+        :disabled="!!filterGroup"
+      >
         <option value="">全部国家</option>
         <option v-for="c in countries" :key="c.code" :value="c.code">
           {{ c.name_zh || c.name_en }} ({{ c.code }})
         </option>
       </select>
-      <select v-model="filterGroup" aria-label="分组">
-        <option value="">全部分组</option>
+      <select
+        v-model="filterGroup"
+        aria-label="M3U 分组"
+        :disabled="!!filterCountry"
+      >
+        <option value="">全部 M3U 分组</option>
         <option v-for="g in groups" :key="g.title" :value="g.title">
           {{ g.title }} ({{ g.channel_count }})
         </option>
