@@ -131,6 +131,7 @@ COLLECT_FEEDS = (
 - `app/fetcher.py` 增加 `async def fetch_text_from(self, bases: Sequence[str], path: str) -> str` 与 `async def fetch_text(self, path: str) -> str`（后者等价于 `fetch_text_from(self._bases, path)`）：与 `fetch_json` 相同的基址遍历、`retries+1` 次、指数退避、成功判定 200 且可解码为 UTF-8 文本；`fetch_json` 可复用同一核心再 `json.loads`。M3U 拉取复用一个 `Fetcher` 传各 feed 自己的 `bases`，不新增依赖、不创建新客户端。
 - `run_refresh_pipeline` 增加关键字参数 `m3u_feeds: Sequence[M3UFeed] = DEFAULT_M3U_FEEDS`，便于测试注入本地 Mock 基址或空序列 `()`（空序列表示不配置 M3U 源）；`main.py` 的调用不传该参数，使用默认真实源。
 - 单个 feed 失败（所有基址重试仍失败、或文本缺少 `#EXTM3U` 头）只记录该 feed 错误并跳过该 feed，不影响其他 feed。
+- 抓取并发：同一轮内用 `asyncio.Semaphore(8)` 限制并发同时抓取所有 feed（避免某个坏主机按 22 个 feed 串行阻塞刷新）；结果按 `m3u_feeds` 原顺序收集并保存为 `(feed, text|error)` 列表，后续解析/过滤/入库仍按原顺序串行执行（保证合并在首个创建频道的 feed 上确定）。
 
 ### 7.2 M3U 解析、过滤与名称归一化（`app/m3u.py` + `app/matching.py`）
 
@@ -144,10 +145,12 @@ COLLECT_FEEDS = (
 
 - `is_youtube_url(url)`：host 属于 `youtube.com`、`www.youtube.com`、`m.youtube.com`、`youtu.be`、`youtube-nocookie.com`、`www.youtube-nocookie.com`（大小写不敏感；畸形 URL 返回 False 不抛异常）。命中则丢弃，计入 `filtered_youtube`。
 - `is_vod_entry(entry)` 命中任一即丢弃，计入 `filtered_vod`：
+
   1. 名称（`entry.name` 或 `display_name`）包含 `春晚`，或匹配 `^\s*(19|20)\d{2}\s*年`，或包含 `合集`、`回放`、`完整版`、`全集`；
   2. URL 路径（忽略 query，大小写不敏感）以 `.mp4`、`.mkv`、`.avi`、`.mov` 结尾，或包含 `/record/`；
   3. `group_title == "其他频道"` 且 URL 路径匹配 `/(huya|yy)/\d+`（第三方直播间的剧集回放）。
 - 规则误伤风险由测试覆盖（直播台如 `环球电视`、`CCTV5+`、`凤凰资讯`（.flv 直播）不得被过滤）。
+- 归一化后主键与显示名键都为空的条目（纯符号/emoji/标点）在过滤阶段丢弃，计入 `filtered_invalid`（不进入入库，避免 `canonical_key` 为空导致的重复建台）。
 
 **名称归一化** `app/matching.py`
 
@@ -198,13 +201,19 @@ famelack 频道字段不变，新增写入 `source='famelack'`（表默认值即
 - 目标频道索引在开始时构建一次并随新建动态更新：
   - 候选频道：`source='famelack'` 且 `removed_at IS NULL` 且所在国家 `enabled=1` 的频道，加上 `source='m3u'` 且 `removed_at IS NULL` 的频道。
   - `key -> [channel_id,...]` 映射来自 `channel_match_keys_for_channel`。
-- 按 `DEFAULT_M3U_FEEDS` 顺序遍历各 feed 的条目（feed 内按文件出现顺序）：
-  1. 用 `channel_match_keys_for_entry(entry)` 依次查索引：主键（`entry.name`）命中则取命中列表中 **id 最小** 的频道；主键未命中再试 `display_name` 的键；都未命中则按 `canonical_key` 查已有 M3U 频道（同样 id 最小），仍没有则新建 M3U 频道并把其匹配键加入索引。
-  2. 流的全局去重沿用现有规则：`url_hash = sha256(url)`，`streams` 不存在则插入（状态 `unknown`），存在则复用；`INSERT OR IGNORE INTO channel_streams(channel_id, stream_id, source)` 以 `source=feed_id` 建立链接。
-  3. 因同一 URL 命中多个 feed/频道时，`channel_streams` 允许同一 `(channel_id, stream_id)` 在不同 source 下各有一行；探测仍只针对 `streams` 唯一行一次。
+- 按 `m3u_feeds` 顺序遍历各 feed 的条目（feed 内按文件出现顺序）：
+  1. 用 `channel_match_keys_for_entry(entry)` 依次查索引，**匹配优先级**：
+     - 先查同类 key 下 `source='famelack'` 的候选频道（取 id 最小者）；
+     - 没有 famelack 候选时再取 `source='m3u'` 的候选频道（取 id 最小者）；
+     - 主键（`entry.name`）未命中再试 `display_name` 的键；
+     - 都未命中则按 `canonical_key` 查已有 M3U 频道（含 `removed_at` 非空的，取 id 最小者）复活并清空 `removed_at`；仍没有则新建 M3U 频道并把其匹配键加入索引。
+     这样 famelack 频道永远优先于同名 M3U 频道，后新增的 famelack 频道不会被旧 M3U 频道压住。
+  2. 若本次命中的是 famelack 频道，但同一匹配键下还存在其他未软删除的 M3U 频道（早期只由 M3U 创建的同名台），把这些 M3U 频道的现有线路迁移到该 famelack 频道（按原 source 复制 `channel_streams` 行，`INSERT OR IGNORE`），并把这些 M3U 频道写 `removed_at=now`（计入 `removed_channels`）。若 famelack 频道之后又被软删除，下次 M3U 刷新会按 `canonical_key` 复活原 M3U 频道。
+  3. 流的全局去重沿用现有规则：`url_hash = sha256(url)`，`streams` 不存在则插入（状态 `unknown`），存在则复用；`INSERT OR IGNORE INTO channel_streams(channel_id, stream_id, source)` 以 `source=feed_id` 建立链接。
+  4. 因同一 URL 命中多个 feed/频道时，`channel_streams` 允许同一 `(channel_id, stream_id)` 在不同 source 下各有一行；探测仍只针对 `streams` 唯一行一次。**读取侧去重**：播放列表的流查询（含 `output_all_streams` 模式）和 `/api/channels` 的 `streams` 字段一律按 `streams.id` 去重（`SELECT DISTINCT s.*` / 按 `s.id` 分组），保证同一频道同一 URL 不会出现两次、`output_all_streams` 不重复输出 URL。
 - 每个成功 feed 处理完后：删除 `channel_streams WHERE source=feed_id` 中不在本次 `(channel_id, stream_id)` 集合内的行。
 - 全部 feed 处理完后：对 `source='m3u' AND removed_at IS NULL` 且已无任何 `channel_streams` 行的频道写 `removed_at=now`。
-- `M3UIngestResult`：`feeds_ok`、`feeds_failed: list[str]`、`feeds_skipped`、`entries`、`filtered_vod`、`filtered_youtube`、`created`、`merged`、`removed_channels`、`links_added`（统计口径写进摘要）。
+- `M3UIngestResult`：`feeds_ok`、`feeds_failed: list[str]`、`entries`、`filtered_vod`、`filtered_youtube`、`filtered_invalid`、`created`、`merged`、`removed_channels`、`links_added`（统计口径写进摘要）。
 - 跨源合并限制说明：只与“启用国家的 famelack 频道 + M3U 频道”匹配；某国家之后被禁用时，已合并到其频道的线路随该频道一起从播放列表消失（不拆回 M3U 频道），重新启用后恢复。
 
 ### 7.5 刷新流水线（`run_refresh_pipeline`）
@@ -232,10 +241,12 @@ famelack 频道字段不变，新增写入 `source='famelack'`（表默认值即
 ```json
 "m3u": {
   "feeds_ok": 0, "feeds_failed": [], "entries": 0,
-  "filtered_vod": 0, "filtered_youtube": 0,
+  "filtered_vod": 0, "filtered_youtube": 0, "filtered_invalid": 0,
   "created": 0, "merged": 0, "removed_channels": 0, "links_added": 0
 }
 ```
+
+兼容性：升级前写入的旧 `refresh_runs.summary` 没有 `m3u` 键，前端和 API 消费者必须按可选处理（summary 原样透出，不做补齐）。
 
 famelack 元数据失败时 `countries_fetched=0`、`countries_failed=[]`、`ingest` 全 0，`errors` 含原因。`has_successful_run` 语义不变。
 
@@ -254,12 +265,13 @@ famelack 元数据失败时 `countries_fetched=0`、`countries_failed=[]`、`ing
 - `GET /api/channels` 新增查询参数：
   - `source`：`famelack` | `m3u`（可选，非法值 400）；
   - `group`：精确匹配 `group_title`（可选，仅对 `source='m3u'` 频道生效）；
-  - 现有 `country`、`status`、`q`、`geo_blocked` 保持不变；`country=m3u` 不是合法国家筛选（走 `source=m3u`）。
+  - 现有 `country`、`status`、`q`、`geo_blocked` 保持不变；`country=m3u` 不是合法国家筛选（走 `source=m3u`），传入时返回空数组而非 400。
+  - 每条频道的 `streams` 按 `streams.id` 去重（同 URL 多来源链接只返回一条）。
 - 新增 `GET /api/channel-groups`（需登录）：返回 `[{"title": "央视频道", "channel_count": 120}, ...]`，统计 `source='m3u' AND removed_at IS NULL AND disabled=0` 的频道按分组聚合，按 `title` 升序；供前端分组下拉框使用。
 - `PATCH /api/channels/{id}`、`PATCH /api/streams/{id}`、`POST /api/streams/{id}/probe` 对 M3U 频道及其流与现有行为一致（含重新生成播放列表）。
 - `GET /api/status` / `GET /api/runs` 的 run.summary 原样透出新增 `m3u` 键。
 - 前端：
-  - `types.ts`：`Channel` 加 `source: "famelack" | "m3u"`、`group_title: string | null`；`RunSummary` 加 `m3u` 块。
+  - `types.ts`：`Channel` 加 `source: "famelack" | "m3u"`、`group_title: string | null`；`RunSummary` 加可选的 `m3u` 块（旧运行记录没有该键）。
   - `ChannelsView.vue`：筛选栏新增“分组”下拉（选项来自 `/api/channel-groups`，空值=全部）；表格“国家”列改为“分组”：famelack 频道显示国家中文名（现有 countries 映射），M3U 频道显示 `group_title` 并可附来源标记；其余操作不变。
   - `StatusView.vue`：最近一次运行摘要显示 M3U 的 feeds 成功/失败数、entries、过滤数、新建/合并/移除数。
 
@@ -292,7 +304,7 @@ famelack 元数据失败时 `countries_fetched=0`、`countries_failed=[]`、`ing
 
 - `tests/test_matching.py`：归一化（繁简、画质后缀、标点、`CCTV-1` vs `CCTV1`、`TVB翡翠台 1080P` vs `翡翠台` 不误并等）。
 - `tests/test_m3u.py`：解析（属性引号、显示名、EXTGRP、缺 URL、无 `#EXTM3U` 头报错）；VOD/YouTube 过滤样例（春晚、年份、`.mp4`、`/record/`、`/huya/`/`/yy/` + `其他频道`、不误伤直播台）；feed 定义含 21 个 Herbert 中文列表且不含 `o_all`/`all`；`fetch_text` 重试/回退。
-- `tests/test_m3u_ingest.py`：跨源合并（按 `name_en`/`name_zh`/译文匹配、多候选取最小 id、无法匹配则新建、同 feed 与跨 feed 重复名合并）；链接 `source` 隔离与按 feed 清理；全局 URL 去重；软删除与再次出现；`removed_at` 清空；`canonical_key` 唯一；YouTube/VOD 条目根本不入 streams。
+- `tests/test_m3u_ingest.py`：跨源合并（按 `name_en`/`name_zh`/译文匹配、famelack 优先于 M3U、同类多候选取最小 id、无法匹配则新建、同 feed 与跨 feed 重复名合并、famelack 后到同名时迁移并软删除旧 M3U 频道）；链接 `source` 隔离与按 feed 清理；全局 URL 去重与读取侧去重（同一 URL 多来源链接在播放列表/`output_all_streams`/频道 API 中只出现一次）；软删除与再次出现；`removed_at` 清空；`canonical_key` 唯一；YouTube/VOD/归一化为空（`filtered_invalid`）条目根本不入 streams。
 - `tests/test_db.py`：旧 schema 迁移保留数据、默认 `source='famelack'`、迁移幂等、哨兵 `m3u` 存在。
 - `tests/test_ingest.py`：famelack 链接 `source='famelack'`，旧链接清理不删除合并的 M3U 链接。
 - `tests/test_pipeline.py`：端到端（famelack + Collect + Herbert 模拟：合并台选最佳流、M3U-only 台进播放列表且分组正确、VOD 被过滤、某 feed 500 保留旧线路、元数据失败但 M3U 成功 → `partial` 且播放列表更新、全部来源失败 → `failed` 且旧播放列表不动）；现有测试按新摘要键调整，`PipelineHarness` 默认传 `m3u_feeds=()`，M3U 测试传入指向 Mock 基址的 `M3UFeed` 列表。
