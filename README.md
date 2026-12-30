@@ -204,6 +204,6 @@ docker-compose.yml
 如果这个项目对你有帮助，欢迎请作者喝杯咖啡：
 
 - **BTC**：`bc1qg0m805lrzs2xv20kv68a66rkma03yttwy3el4m`
-- **USDT**：`0xB0e01899b616755D96188dC4d61e3086c5CAA955`
+- **USDT（Arbitrum One 网络）**：`0xB0e01899b616755D96188dC4d61e3086c5CAA955`
 
-转账前请核对地址与网络。感谢支持！
+转账前请核对地址与网络（USDT 请选择 Arbitrum One）。感谢支持！
